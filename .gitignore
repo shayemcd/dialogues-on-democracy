@@ -1,0 +1,119 @@
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+
+# OS / editor junk
+.DS_Store
+.Rhistory
+.RData
+.RDataTmp*
+~$*
+__pycache__/
+*.pyc
+.Rproj.user/
+.ipynb_checkpoints/
+.venv/
+node_modules/
+
+# Quarto / R Markdown build artifacts
+/.quarto/
+_freeze/
+*_files/
+
+# Posit/RStudio local publish state, tooling and local configs
+.posit/
+rsconnect/
+.claude/
+.planners/
+.pre-commit-config.yaml
+/.luarc.json
+*.code-workspace
+
+# Local folders
+1-explore/
+2-design/
+3-launch/
+4-analysis/
+5-disseminate/
+literature/
+lit/
+peer-review
+Paper 2 - Dialogues on Democracy.md
+
+# Raw data. Anonymized before sharing.
+**/raw/**
+**/raw data/**
+**/Raw Data/**
+**/raw_data/**
+!**/raw/.gitkeep
+!**/raw/README.md
+!**/raw/original_dfs_shareable.RData
+!**/raw data/.gitkeep
+!**/raw data/README.md
+
+# Superseded / exploratory material
+**/ARCHIVE/
+**/_ARCHIVE/
+**/archive/
+**/_archive/
+data/ARCHIVE/
+scripts/_ARCHIVE/
+figures/_intermediate/
+notes/
+
+# Scratch files
+*.bak
+Rplots.pdf
+.Rapp.history
+scripts/figures/
+scripts/results/
+
+# Manuscript number check results
+scripts/99_check_manuscript_numbers.R
+results/manuscript_number_check.csv
+results/manuscript_number_coverage.csv
+
+# Scripts and outputs not included in the final manuscript
+scripts/05_results_effects_cleanresults.*
+scripts/09_heterogeneity_forests.*
+scripts/09b_heterogeneity_checks.*
+scripts/10_mediation.*
+
+# Full (unabridged) exploratory versions kept locally
+*_FULL.Rmd
+*_FULL.html
+
+# Outputs only produced by the unabridged *_FULL.Rmd scripts
+data/df_efficacy_predictors.RData
+data/df_argument_quality_coded.xlsx
+
+# Outputs no script reads
+data/df_aiconspfin.xlsx
+data/df_clean.xlsx
+
+# Shiny app local caches (rebuilt on demand from data/clean_dfs.RData)
+scripts/shiny-app/df_long.RData
+scripts/shiny-app/df_app.RData
+scripts/shiny-app/*.RData
+
+FIGURE_MANIFEST.md
+
+# Unpublished robustness script (random-forest importance)
+scripts/06b_random_forests.Rmd
+scripts/06b_random_forests.html
+
+# Surveys as fielded (uncorrected Study 2 flow); only the _clean versions are shared
+surveys/Study1_Survey.qsf
+surveys/Study2_Survey.qsf
+
+# Personal example script (writes to a local cloud folder)
+scripts/nlp-functions/exampleusage.R
+
+# One-off redaction script: lists response IDs next to the details that were removed
+scripts/redact_free_text_*.R
+
+# Figures not used in the paper (made by the private scripts 06b, 09 and 10)
+figures/supplement/fig-causal-forest.png
+figures/supplement/fig-mediation-diagram.png
+figures/supplement/fig-rf-importance-2020denialism.png

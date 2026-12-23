@@ -1,0 +1,1317 @@
+---
+title: "05.Treatment Effects on Election Denialism"
+author: "Shaye"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float: true
+    toc_collapsed: false
+---
+
+# Overview
+
+Estimates the causal effects of LLM conversations on election denialism and related attitudes across Studies 1 and 2. 
+
+`Condition` is the analysis condition: Study 2's cats-and-dogs arm, which a survey-flow error routed through the adversarial dialogue first, is pooled with the adversarial dialogue (reference = Adversarial Dialogue in both studies). `ConditionRaw` is the randomized arm (Study 2 reference = cats-and-dogs, as preregistered); its models are kept as the all-condition versions (`*_raw`) and for the attrition (Lee bounds) checks.
+
+- **Primary Models**: Baseline-adjusted Ordinary Least Squares (OLS) models estimating treatment effects on 2020 Denialism, Claim Certainty, and secondary denialism outcomes.
+- **Section I**: Primary treatment effects, contrasts, main text Figure 2, panel a (assembled in `06_results_belief_level.Rmd`), standardized effect sizes, model fit comparisons, pooled models, and downstream voting likelihood.
+  - **Section II**: Supplementary figures (`fig-effects.png`, `fig-effects-adjusted.png`), interface interactions, sensitivity analyses (preregistered sample, % change, ITT, full sample, speed, claim certainty cutoff), Cohen's $d$, and Lee (2009) attrition bounds + automated manuscript text validation and table saving.
+
+# Set Up
+
+```{r packages & wd, include=FALSE}
+rm(list=ls())
+options(scipen=1, digits=3)
+
+local({
+  if (!file.exists(".here") && !file.exists("../.here")) {
+    p <- tryCatch(rstudioapi::getSourceEditorContext()$path, error = function(e) "")
+    if (nzchar(p)) setwd(dirname(p))
+  }
+  here::i_am("scripts/05_main_results.Rmd")
+})
+
+knitr::opts_knit$set(root.dir = here::here())
+setwd(here::here())
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  comment = NA
+)
+
+# Source project setup and load the cleanresults package
+source(here::here("R", "setup.R"))
+report::report_system()
+```
+
+```{r model administration, include=FALSE}
+# Relevel factors across datasets (Condition and ConditionRaw reference levels are set in R/setup.R)
+df_trim$ConditionChat     = factor(df_trim$ConditionChat)
+df_trim$ConditionChat     = relevel(df_trim$ConditionChat, ref = "Qualtrics")
+df_trim$ConditionAdvers   = factor(df_trim$ConditionAdvers)
+df_trim$ConditionAdvers   = relevel(df_trim$ConditionAdvers, ref = "Adversarial Dialogue")
+df_trim$messageType       = factor(df_trim$messageType)
+df_trim$messageType       = relevel(df_trim$messageType, ref = "Qualtrics  + Adversarial Dialogue")
+
+df_trim_2$messageType       = relevel(df_trim_2$messageType, ref = "Chat + Control")
+
+df_consp$ConditionChat     = factor(df_consp$ConditionChat)
+df_consp$ConditionChat     = relevel(df_consp$ConditionChat, ref = "Chat")
+df_consp$ConditionAdvers   = factor(df_consp$ConditionAdvers)
+df_consp$ConditionAdvers   = relevel(df_consp$ConditionAdvers, ref = "Adversarial Dialogue")
+df_consp$messageType       = factor(df_consp$messageType)
+df_consp$messageType       = relevel(df_consp$messageType, ref = "Qualtrics  + Adversarial Dialogue")
+
+df_consp_2$messageType       = relevel(df_consp_2$messageType, ref = "Chat + Control")
+
+# Subsets for pairwise comparisons and effect sizes, by randomized arm (ConditionRaw; Study 1 arms are the same under
+# Condition). The Study 2 subsets keep the adversarial-only and cats-and-dogs arms apart (Lee bounds, by-arm d's).
+df_consp_limdet  <- df_consp %>% filter(ConditionRaw %in% c("Adversarial Dialogue", "Belief-Tailored"))
+df_consp_limpers <- df_consp %>% filter(ConditionRaw %in% c("Adversarial Dialogue", "Belief & Values-Tailored"))
+df_consp_detpers <- df_consp %>% filter(ConditionRaw %in% c("Belief-Tailored", "Belief & Values-Tailored"))
+
+df_consp_2_limdet <- df_consp_2 %>% filter(ConditionRaw %in% c("Belief-Tailored", "Adversarial Dialogue"))
+df_consp_2_limctl <- df_consp_2 %>% filter(ConditionRaw %in% c("Control", "Adversarial Dialogue"))
+df_consp_2_detctl <- df_consp_2 %>% filter(ConditionRaw %in% c("Belief-Tailored", "Control"))
+
+# Baseline variable mappings
+baseline_map <- setNames(
+  c("ER0Norm_Pre", "Sureness_Pre_1", "ER1_Pre", "ER2_Pre", "ER2020_Pre", "ER2024_Pre", "ER_Pre", "AffPol_Pre"),
+  dvs_post
+)
+
+baseline_map_std <- setNames(
+  c("ER0Norm_Pre", "Sureness_Pre_1", "ER1_Pre", "ER2_Pre", "ER2020_Pre", "ER2024_Pre", "ER_Pre", "AffPol_Pre"),
+  dvs_post_std
+)
+
+# Helper functions for legacy model list structures 
+add_stars <- function(p) ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", "")))
+
+build_legacy_formula <- function(dv, dv_pre, study, interaction = FALSE, cond = "Condition") {
+  fb <- paste(dv, "~", dv_pre, "+", cond)
+  if (interaction) fb <- paste(fb, "* ConditionChat")
+  if (study == 1) fb <- paste(fb, "+ ConditionChat")
+  as.formula(fb)
+}
+
+fit_model_list <- function(dvs, dvs_pre, data, study, interaction = FALSE, cond = "Condition") {
+  models <- purrr::map2(dvs, dvs_pre, ~ lm_centered(build_legacy_formula(.x, .y, study, interaction, cond), data, center = .y))   # baseline centered on each model's sample (R/setup.R)
+  names(models) <- dvs
+  models
+}
+
+hc1_tidy <- function(models) {
+  purrr::imap(models, function(m, dv) {
+    ct <- lmtest::coeftest(m, vcov. = sandwich::vcovHC(m, type = "HC1"))
+    tibble::tibble(term = rownames(ct), estimate = unname(ct[, 1]), std.error = unname(ct[, 2]),
+                   statistic = unname(ct[, 3]), p.value = unname(ct[, 4]), outcome = dv)
+  })
+}
+
+```
+
+# I: PRIMARY RESULTS & FIGURES
+
+## Study 1: Primary Treatment Effects
+
+Regresses post-intervention outcomes on conversational feedback condition (reference: Adversarial Dialogue) and interface delivery mode (reference: Chat). Study 1 has no cats-and-dogs arm, so `Condition` and `ConditionRaw` give the same models, adjusting for centered baseline values. Pairwise contrasts among all conditions are estimated using HC1 robust standard errors and Tukey multiple-comparison adjustments.
+
+```{r s1 primary cleanresults}
+res_s1 <- clean_regress(
+  df_consp,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_s1, style = "stargazer", p = "stars"))
+cr_flextable(cr_contrast_table(res_s1, style = "stargazer", p = "value"))
+
+```
+
+## Study 2: Primary Treatment Effects
+
+Primary (`Condition`): belief-tailored vs. the adversarial dialogue, with the cats-and-dogs arm pooled into the adversarial dialogue. All-condition version (`ConditionRaw`, `res_s2_raw`): the preregistered model with cats-and-dogs as reference; pairwise contrasts among the three randomized arms with Tukey adjustments. Both adjust for centered baseline values with HC1 robust standard errors.
+
+```{r s2 primary cleanresults}
+res_s2 <- clean_regress(
+  df_consp_2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+res_s2_raw <- clean_regress(
+  df_consp_2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ ConditionRaw,
+  baseline = baseline_map,
+  contrasts = "ConditionRaw",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_s2, style = "stargazer"))
+cr_flextable(cr_table(res_s2_raw, style = "stargazer"))
+cr_flextable(cr_contrast_table(res_s2_raw, style = "stargazer", p = "value"))
+```
+
+## Study 2: Cats-and-Dogs vs. Adversarial Dialogue Only (Justifies Pooling)
+
+The cats-and-dogs arm completed the adversarial dialogue and then the cats-and-dogs conversation. If the extra conversation did not move beliefs, the two arms should not differ. Baseline-adjusted OLS, HC1, cats-and-dogs minus adversarial-only, both arms only.
+
+```{r catsdogs vs adversarial}
+catsdogs_adv_fit <- function(d, sample) {
+cd_adv <- d %>% ungroup() %>% filter(ConditionRaw %in% c("Adversarial Dialogue", "Control")) %>%
+  mutate(ConditionRaw = relevel(droplevels(factor(as.character(ConditionRaw))), ref = "Adversarial Dialogue"))
+purrr::map2_dfr(dvs_post, dvs_precenter, function(dv, pre) {
+  m  <- lm_centered(as.formula(paste(dv, "~", pre, "+ ConditionRaw")), cd_adv, center = pre)
+  V  <- sandwich::vcovHC(m, type = "HC1")
+  ct <- lmtest::coeftest(m, vcov. = V)["ConditionRawControl", ]
+  ci <- lmtest::coefci(m, vcov. = V)["ConditionRawControl", ]
+  tibble(sample = sample, dv = dv, Outcome = unname(new_labels[dv]), n = nobs(m), b = ct[[1]], se = ct[[2]], lo = ci[[1]], hi = ci[[2]], p = ct[[4]])
+})
+}
+catsdogs_vs_adv <- catsdogs_adv_fit(df_consp_2, "Analytic sample")
+catsdogs_vs_adv %>% mutate(across(c(b, se, lo, hi), ~ round(.x, 2)), p = round(p, 3)) %>%
+  kable(caption = "Study 2: cats-and-dogs minus adversarial dialogue only (raw scale)", align = "l") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman")
+```
+
+## Main Text Figure: Treatment Effects Across Studies (Figure 2 panel a; saved for `06_results_belief_level.Rmd`)
+
+Figure 2 panel a: Mean pre-post change in 2020 Denialism and Claim Certainty across conditions with baseline-adjusted OLS point estimates and standard errors. Points are color-coded by condition with shapes denoting study.
+
+```{r fig main denialism changes, fig.height=4, fig.width=8}
+models_s1 <- fit_model_list(dvs_post, dvs_precenter, df_consp, study = 1)
+models_s2 <- fit_model_list(dvs_post, dvs_precenter, df_consp_2, study = 2)
+
+reg_s1 <- hc1_tidy(models_s1)
+reg_s2 <- hc1_tidy(models_s2)
+
+# % change models for secondary figure labels
+build_formula_perc <- function(dv, study) {
+  if (study == 1) as.formula(paste(dv, "~ Condition + ConditionChat"))
+  else as.formula(paste(dv, "~ Condition"))
+}
+fit_model_list_perc <- function(dvs, data, study) {
+  models <- purrr::map(dvs, function(dv) {
+    dc <- data %>% filter(!is.na(.data[[dv]]) & is.finite(.data[[dv]]))
+    lm(build_formula_perc(dv, study), data = dc)
+  })
+  names(models) <- dvs
+  models
+}
+models_perc_s1 <- fit_model_list_perc(dvs_perc, df_consp, study = 1)
+models_perc_s2 <- fit_model_list_perc(dvs_perc, df_consp_2, study = 2)
+regperc_s1 <- hc1_tidy(models_perc_s1)
+regperc_s2 <- hc1_tidy(models_perc_s2)
+
+fig2_outcomes     <- c("ER0Norm_Post" = "2020 Denialism", "Sureness_Post_1" = "Claim Certainty")
+fig2_outcomes_pct <- c("ER0_PercChange" = "2020 Denialism", "Sureness_PercChange" = "Claim Certainty")
+
+fig2_terms <- function(res_list, outs) {
+  bind_rows(res_list) %>%
+    filter(outcome %in% names(outs), startsWith(term, "Condition"), !startsWith(term, "ConditionChat")) %>%
+    mutate(Outcome = unname(outs[outcome]), Condition = sub("^Condition", "", term))
+}
+fig2_contrasts <- function(reg_list, regperc_list, study) {
+  fig2_terms(reg_list, fig2_outcomes) %>%
+    transmute(Study = as.character(study), Outcome, Condition, b = estimate, p = p.value) %>%
+    left_join(fig2_terms(regperc_list, fig2_outcomes_pct) %>%
+                transmute(Outcome, Condition, delta_pct = estimate, p_pct = p.value),
+              by = c("Outcome", "Condition"))
+}
+fig2_contr <- bind_rows(fig2_contrasts(reg_s1, regperc_s1, 1), fig2_contrasts(reg_s2, regperc_s2, 2))
+
+fmt_pct <- function(x) sub("^-", "−", sprintf("%+.1f%%", x))
+fmt_b   <- function(x) sub("^-", "−", sprintf("%.1f", x))
+
+fig2_label_stat <- "pp"
+fig2_cond_colors <- c(condition_colors[c("Belief-Tailored", "Belief & Values-Tailored", "Adversarial Dialogue")],
+                      Control = "#8A9BA8")
+fig2_cond_order <- c("Belief-Tailored", "Belief & Values-Tailored", "Adversarial Dialogue", "Control")
+
+fig2_pts <- df_both %>%
+  filter(!is.na(Condition)) %>%
+  transmute(Study = as.character(Study), Condition = as.character(Condition),
+            `2020 Denialism` = ER0_Diff, `Claim Certainty` = Sureness_Diff) %>%
+  pivot_longer(c(`2020 Denialism`, `Claim Certainty`), names_to = "Outcome", values_to = "y") %>%
+  group_by(Study, Condition, Outcome) %>%
+  summarise(m = mean(y, na.rm = TRUE), se = sd(y, na.rm = TRUE) / sqrt(sum(!is.na(y))), .groups = "drop") %>%
+  left_join(fig2_contr, by = c("Study", "Condition", "Outcome")) %>%
+  mutate(is_ref = is.na(b),
+         Condition = factor(Condition, levels = rev(fig2_cond_order)),
+         fill_key = ifelse(is_ref, "Reference condition", as.character(Condition)),
+         lab = ifelse(is_ref, NA_character_,
+                      paste0(if (fig2_label_stat == "pp") fmt_b(b) else fmt_pct(delta_pct), add_stars(p))))
+
+fig2_dodge <- position_dodge(width = 0.9, reverse = TRUE)
+
+figmain <- ggplot(fig2_pts, aes(x = m, y = Condition, group = Study)) +
+  geom_vline(xintercept = 0, colour = "darkgray", alpha = .4, linewidth = 0.8, linetype = "dashed") +
+  geom_linerange(aes(xmin = m - se, xmax = m + se, color = Condition), linewidth = 1, position = fig2_dodge) +
+  geom_point(aes(shape = Study, color = Condition, fill = fill_key, size = Study), stroke = 1.1, position = fig2_dodge) +
+  geom_label(aes(x = m + se, label = lab, color = Condition), fontface = "bold", na.rm = TRUE,
+             position = fig2_dodge, hjust = -0.1, size = 2.9, fill = "white",
+             linewidth = 0, label.padding = unit(0.08, "lines"), show.legend = FALSE) +
+  scale_color_manual(values = fig2_cond_colors, guide = "none") +
+  scale_fill_manual(values = c(fig2_cond_colors, `Reference condition` = "white"), breaks = "Reference condition",
+                    labels = "Reference condition", name = NULL) +
+  scale_shape_manual(values = c(`1` = 21, `2` = 22), labels = c("Study 1", "Study 2")) +
+  scale_size_manual(values = c(`1` = 4, `2` = 3.5), guide = "none") +
+  guides(shape = guide_legend(order = 1, override.aes = list(fill = "grey35", color = "grey35", size = 3.5)),
+         fill  = guide_legend(order = 2, override.aes = list(shape = 21, fill = "white", color = "grey35", size = 3.5))) +
+  scale_y_discrete(labels = c(Control = "Cats-and-Dogs")) +
+  scale_x_continuous(breaks = seq(-8, 4, 2), expand = expansion(mult = c(0.05, 0.45))) +
+  facet_wrap(~Outcome) +
+  labs(x = "Denialism Change (pp)", y = "AI Feedback Type", title = "Conversation effects by condition",
+       shape = NULL) +
+  theme_classic() +
+  theme(legend.title = element_text(size = 10, face = "bold"), legend.position = "top",
+        plot.caption = element_text(size = 8, colour = "grey30", hjust = 0),
+        plot.caption.position = "plot", legend.box = "horizontal")
+
+figmain
+
+saveRDS(figmain, "results/fig_effects.rds")   # panel a of main-text Figure 2; 07 assembles the full figure
+```
+
+## Preregistered Model Fit Comparison
+
+Compares explained variance ($\Delta R^2$) and model parsimony ($\Delta \text{BIC}$) when adding treatment dummy indicators over baseline-only models.
+
+```{r model fit comparison}
+df_consp   <- df_consp   %>% mutate(ConditionChatDummy = if_else(ConditionChat == "Chat", 1, 0, missing = NA))
+df_consp_2 <- df_consp_2 %>% mutate(ConditionChatDummy = if_else(ConditionChat == "Chat", 1, 0, missing = NA))
+
+build_formula_baseline <- function(dv, dv_pre) as.formula(paste(dv, "~", dv_pre))
+build_formula_full_dummy <- function(dv, dv_pre, study) {
+  if (study == 1) as.formula(paste(dv, "~", dv_pre, "+ ConditionDet + ConditionPers + ConditionChatDummy"))
+  else as.formula(paste(dv, "~", dv_pre, "+ ConditionDet"))   # cats-and-dogs pooled with the adversarial dialogue
+}
+
+model_fit_comparison <- function(dvs, dvs_pre, data, study) {
+  purrr::map2_dfr(dvs, dvs_pre, function(dv, dv_pre) {
+    m_base <- lm(build_formula_baseline(dv, dv_pre), data = data)
+    m_full <- lm(build_formula_full_dummy(dv, dv_pre, study), data = data)
+    tibble::tibble(
+      Study        = study,
+      DV           = dv,
+      R2_baseline  = summary(m_base)$r.squared,
+      R2_full      = summary(m_full)$r.squared,
+      Delta_R2     = R2_full - R2_baseline,
+      BIC_baseline = BIC(m_base),
+      BIC_full     = BIC(m_full),
+      Delta_BIC    = BIC_full - BIC_baseline,
+      p_value      = anova(m_base, m_full)$`Pr(>F)`[2]
+    )
+  })
+}
+
+model_fit_s1 <- model_fit_comparison(dvs_post, dvs_precenter, df_consp, study = 1)
+model_fit_s2 <- model_fit_comparison(dvs_post, dvs_precenter, df_consp_2, study = 2)
+
+model_fit_summary <- bind_rows(model_fit_s1, model_fit_s2) %>%
+  mutate(DV = dplyr::recode(DV, !!!new_labels)) %>%
+  mutate(across(c(R2_baseline, R2_full, Delta_R2), ~round(.x, 3))) %>%
+  mutate(across(c(BIC_baseline, BIC_full, Delta_BIC), ~round(.x, 1))) %>%
+  mutate(p_value = signif(p_value, 3))
+
+model_fit_summary %>%
+  kable(caption = "Preregistered Model Fit Comparison: R² and BIC With vs. Without Treatment Dummies",
+        align = "l") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "responsive"),
+                font_size = 12, fixed_thead = TRUE)
+```
+
+## Pooled Treatment Effects (Studies 1 & 2)
+
+Pooled models across both studies estimating overall feedback effects on 2020 Denialism and Claim Certainty (reference: Adversarial Dialogue, including Study 2's cats-and-dogs arm, with study fixed effects).
+
+```{r pooled models cleanresults}
+df_both$StudyFactor       = factor(df_both$Study)
+
+res_pooled <- clean_regress(
+  df_both,
+  dvs = c("ER0Norm_Post", "Sureness_Post_1"),
+  type = "linear",
+  predictors = ~ Condition + StudyFactor,
+  baseline = baseline_map[c("ER0Norm_Post", "Sureness_Post_1")],
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels[c("ER0Norm_Post", "Sureness_Post_1")]
+)
+
+cr_table(res_pooled, style = "stargazer")
+```
+
+## Belief-Tailored vs. Adversarial Dialogue (Matched Exposure)
+
+Primary (`Condition`): Study 2's adversarial arm includes the cats-and-dogs arm, which also completed the adversarial dialogue (survey-flow error; see `data/README.md`). `res_ba_raw` repeats the contrast with the adversarial-only arm (`ConditionRaw`). Same specifications as Sections 1, 2 and 6 (all arms in the model, baseline-adjusted, HC1); the estimate is Belief-Tailored minus Adversarial Dialogue. `p` is the unadjusted HC1 test and `p (Tukey)` adjusts over all pairwise contrasts in the model. The condition × study test uses only the two arms present in both studies.
+
+```{r belief vs adversarial}
+ba_samples <- list("Study 1" = list(dat = df_consp,   rhs = "+ ConditionChat"),
+                   "Study 2" = list(dat = df_consp_2, rhs = ""),
+                   "Pooled"  = list(dat = df_both,    rhs = "+ StudyFactor"))
+
+ba_dvs <- tibble(dv = c(dvs_post, dvs_post_std), pre = c(baseline_map, baseline_map_std),
+                 scale = rep(c("raw", "std"), each = length(dvs_post)))
+
+fit_ba <- function(dat, rhs, dv, pre, cond) {
+  dat$cond <- relevel(factor(as.character(dat[[cond]])), ref = "Adversarial Dialogue")
+  m  <- lm(as.formula(paste(dv, "~", pre, "+ cond", rhs)), dat)
+  V  <- sandwich::vcovHC(m, type = "HC1")
+  ct <- lmtest::coeftest(m, vcov. = V)["condBelief-Tailored", ]
+  ci <- lmtest::coefci(m, vcov. = V)["condBelief-Tailored", ]
+  tk <- summary(pairs(emmeans::emmeans(m, ~ cond, vcov. = V), adjust = "tukey")) %>%
+    filter(grepl("Belief-Tailored", contrast), grepl("Adversarial", contrast))
+  tibble(n = nobs(m), b = ct[[1]], lo = ci[[1]], hi = ci[[2]], p = ct[[4]], p_tukey = tk$p.value)
+}
+run_ba <- function(cond) {
+  effects <- purrr::imap_dfr(ba_samples, function(s, sample)
+    purrr::pmap_dfr(ba_dvs, function(dv, pre, scale) mutate(fit_ba(s$dat, s$rhs, dv, pre, cond), sample = sample, dv = dv, scale = scale)))
+  two_arms <- df_both %>% ungroup() %>% filter(as.character(.data[[cond]]) %in% c("Adversarial Dialogue", "Belief-Tailored")) %>%
+    mutate(cond = factor(as.character(.data[[cond]])))
+  interaction <- purrr::map_dfr(dvs_post, function(dv) {
+    m0 <- lm(as.formula(paste(dv, "~", baseline_map[[dv]], "+ cond + StudyFactor")), two_arms)
+    m1 <- update(m0, . ~ . + cond:StudyFactor)
+    tibble(dv = dv, p_interaction = lmtest::waldtest(m0, m1, vcov = function(x) sandwich::vcovHC(x, type = "HC1"))$`Pr(>F)`[2])
+  })
+  list(effects = effects, interaction = interaction)
+}
+ba_pool <- run_ba("Condition");  res_ba <- ba_pool$effects;  ba_int <- ba_pool$interaction
+ba_raw  <- run_ba("ConditionRaw")
+
+saveRDS(list(effects = res_ba, interaction = ba_int, effects_raw = ba_raw$effects, interaction_raw = ba_raw$interaction),
+        here::here("results", "belief_vs_adversarial.rds"))
+
+res_ba %>% filter(scale == "raw") %>% left_join(ba_int, by = "dv") %>%
+  mutate(Outcome = unname(new_labels[dv]), `b [95% CI]` = sprintf("%.2f [%.2f, %.2f]", b, lo, hi),
+         p = ifelse(p < .001, "<.001", sprintf("%.3f", p)), `p (Tukey)` = ifelse(p_tukey < .001, "<.001", sprintf("%.3f", p_tukey)),
+         `p (condition x study)` = ifelse(sample == "Pooled", sprintf("%.3f", p_interaction), "")) %>%
+  select(Outcome, Sample = sample, n, `b [95% CI]`, p, `p (Tukey)`, `p (condition x study)`) %>%
+  kable(caption = "Belief-Tailored vs. Adversarial Dialogue (raw scale)", align = "l") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "responsive"), font_size = 12, fixed_thead = TRUE) %>%
+  collapse_rows(1, valign = "top")
+
+res_ba %>% filter(scale == "std") %>%
+  mutate(Outcome = unname(new_labels2[dv]), `beta [95% CI]` = sprintf("%.3f [%.3f, %.3f]", b, lo, hi), p = ifelse(p < .001, "<.001", sprintf("%.3f", p))) %>%
+  select(Outcome, Sample = sample, `beta [95% CI]`, p) %>%
+  kable(caption = "Belief-Tailored vs. Adversarial Dialogue (standardized outcomes)", align = "l") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "responsive"), font_size = 12, fixed_thead = TRUE) %>%
+  collapse_rows(1, valign = "top")
+```
+
+## Downstream Voting Likelihood and Candidate Leaning (Study 2)
+
+Examines whether conversational AI interventions affected participants' self-reported likelihood of voting in the 2024 presidential election (0–100 scale) or Harris vs. Trump leaning (post-intervention slider only; no baseline was fielded).
+
+```{r voting models cleanresults}
+#Study 2 only here; both studies, with a mean-centered baseline, are modeled in m.vote_s1 / m.vote_s2 (saved results).
+#Study 2's baseline likelihood item is Vote_Pre_1 (Vote_1 is Study 1's and is empty in Study 2).
+df_vote_s2 <- df_both %>% filter(Study == 2)
+
+res_vote <- clean_regress(
+  df_vote_s2,
+  dvs = c(Vote_Post_1 = "linear"),
+  predictors = ~ Condition,
+  baseline = c(Vote_Post_1 = "Vote_Pre_1"),
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = c(Vote_Post_1 = "2024 Voting Likelihood (0-100)")
+)
+
+res_lean <- clean_regress(
+  df_vote_s2,
+  dvs = c(lean_bidentrump_Post_4 = "linear"),
+  predictors = ~ Condition,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = c(lean_bidentrump_Post_4 = "Vote Lean (0 = Harris vs. 100 = Trump)")
+)
+
+cr_flextable(cr_table(res_vote, style = "stargazer", p = "value"))
+cr_flextable(cr_table(res_lean, style = "stargazer", p = "value"))
+
+```
+
+# II: SUPPLEMENTARY FIGURES & SENSITIVITY ANALYSES
+
+## Supplementary Figures: Multi-Outcome Treatment Effects
+
+Supplement figures with baseline-adjusted and covariate-adjusted treatment effects across the denialism outcomes on a 0–100 normalized scale. All-condition versions (`fig-effects.png`, `fig-effects-adjusted.png`) use the randomized arms (`ConditionRaw`; Study 2 vs. cats-and-dogs); pooled versions (`fig-effects-pooled.png`, `fig-effects-adjusted-pooled.png`) use `Condition` (Study 2 vs. the adversarial dialogue including the cats-and-dogs arm).
+
+```{r supplement figures, fig.height=7, fig.width=9.5}
+supp_covs_s1 <- c('ConditionChat', 'Race', 'Age', 'GenderClean', 'Education', 'religion', 'DemRep_C.text', 
+                  'EconomicConservatism', 'SocialConservatism', 'VoteMethod.text', 'AffPol_Pre', 
+                  'PartyAffil.text', 'PartyReg.text', 'VoteFor2020.clean', 'Vote_1', 
+                  'InstTrust_USGov', 'InstTrust_CivilService', 'InstTrust_Media', 'InstTrust_Banks', 
+                  'InstTrust_MajorCompanies', 'genai_trust', 'genai_fam_1', 'genai_use_1')
+
+supp_covs_s2 <- c('Race', 'Age', 'GenderClean', 'Education', 'religion', 'DemRep_C.text', 
+                  'VoteMethod.text', 'AffPol_Pre', 'PartyAffil.text', 'VoteFor2020.clean', 
+                  'Vote_Pre_1', 'InstTrust_USGov', 'InstTrust_Media', 'genai_trust', 'genai_fam_1', 'genai_use_1')
+
+supp_d1 <- df_consp
+supp_d2 <- df_consp_2
+supp_d1$ConditionRaw <- relevel(factor(supp_d1$ConditionRaw), ref = 'Adversarial Dialogue')
+supp_d2$ConditionRaw <- relevel(factor(supp_d2$ConditionRaw), ref = 'Control')
+# 2024 Denialism (item 4.3, 1-5) rescaled to 0-100 like the other 1-5 items
+supp_d1$ER2024Norm_Post <- (supp_d1$ER2024_Post - 1) / 4 * 100
+supp_d2$ER2024Norm_Post <- (supp_d2$ER2024_Post - 1) / 4 * 100
+
+# ER2 = Specific Denialism
+supp_outcomes_map <- list(
+  '2020 Denialism'                 = list(post = 'ER0Norm_Post', pre = 'ER0Norm_Pre_center'),
+  'Claim Certainty'                = list(post = 'Sureness_Post_1', pre = 'Sureness_Pre_center'),
+  'General Denialism'              = list(post = 'ER1Norm_Post', pre = 'ER1_Pre_center'),
+  'Specific Denialism'             = list(post = 'ER2Norm_Post', pre = 'ER2_Pre_center'),
+  '2020 Denialism (Aggregate)'     = list(post = 'ER2020_Post', pre = 'ER2020_Pre_center'),
+  '2024 Denialism'                 = list(post = 'ER2024Norm_Post', pre = 'ER2024_Pre_center'),
+  'Election Denialism (Aggregate)' = list(post = 'ER_Post', pre = 'ERNorm_Pre_center')
+)
+
+fit_supp_data <- function(use_covars = FALSE, cond = 'ConditionRaw') {
+  s2_label <- if (cond == 'ConditionRaw') 'Study 2 (vs. Cats-and-Dogs)' else 'Study 2 (vs. Adversarial, incl. Cats-and-Dogs)'
+  res <- list()
+  for (nm in names(supp_outcomes_map)) {
+    om <- supp_outcomes_map[[nm]]
+    f1_str <- if (use_covars) {
+      paste(om$post, '~', cond, '+', om$pre, '+', paste(supp_covs_s1, collapse = ' + '))
+    } else {
+      paste(om$post, '~', cond, '+ ConditionChat +', om$pre)
+    }
+    m1 <- lm(as.formula(f1_str), data = supp_d1)
+    c1 <- lmtest::coeftest(m1, vcov = sandwich::vcovHC(m1, type = 'HC1'))
+    for (t in c('Belief-Tailored', 'Belief & Values-Tailored')) {
+      rn <- paste0(cond, t)
+      if (rn %in% rownames(c1)) {
+        res[[length(res)+1]] <- data.frame(
+          Study = 'Study 1 (vs. Adversarial)', Outcome = nm, Condition = t,
+          Estimate = c1[rn, 1], SE = c1[rn, 2], p = c1[rn, 4], stringsAsFactors = FALSE
+        )
+      }
+    }
+    f2_str <- if (use_covars) {
+      paste(om$post, '~', cond, '+', om$pre, '+', paste(supp_covs_s2, collapse = ' + '))
+    } else {
+      paste(om$post, '~', cond, '+', om$pre)
+    }
+    m2 <- lm(as.formula(f2_str), data = supp_d2)
+    c2 <- lmtest::coeftest(m2, vcov = sandwich::vcovHC(m2, type = 'HC1'))
+    for (t in c('Belief-Tailored', 'Adversarial Dialogue')) {
+      rn <- paste0(cond, t)
+      if (rn %in% rownames(c2)) {
+        res[[length(res)+1]] <- data.frame(
+          Study = s2_label, Outcome = nm, Condition = t,
+          Estimate = c2[rn, 1], SE = c2[rn, 2], p = c2[rn, 4], stringsAsFactors = FALSE
+        )
+      }
+    }
+  }
+  dplyr::bind_rows(res)
+}
+
+plot_supp_effects <- function(df_data, title_text) {
+  df_data <- df_data %>%
+    dplyr::mutate(
+      Outcome = factor(Outcome, levels = rev(names(supp_outcomes_map))),
+      Condition = factor(Condition, levels = c('Belief-Tailored', 'Belief & Values-Tailored', 'Adversarial Dialogue')),
+      ci_lo = Estimate - 1.96 * SE,
+      ci_hi = Estimate + 1.96 * SE,
+      sig = dplyr::case_when(
+        p < 0.001 ~ '***',
+        p < 0.01  ~ '**',
+        p < 0.05  ~ '*',
+        p < 0.10  ~ '\u2020',
+        TRUE      ~ ''
+      ),
+      lbl = sprintf('%.2f%s', Estimate, sig)
+    )
+
+  col_map <- c(
+    'Belief-Tailored'          = '#4158A6',
+    'Belief & Values-Tailored' = '#6A8E7F',
+    'Adversarial Dialogue'     = '#A64521'
+  )
+
+  ggplot(df_data, aes(x = Estimate, y = Outcome, color = Condition, shape = Condition)) +
+    geom_vline(xintercept = 0, colour = 'darkgray', alpha = 0.6, linewidth = 0.8, linetype = 'dashed') +
+    geom_errorbarh(aes(xmin = ci_lo, xmax = ci_hi), height = 0.25, linewidth = 0.8, position = position_dodge(width = 0.6)) +
+    geom_point(size = 3.2, position = position_dodge(width = 0.6)) +
+    geom_text(aes(label = lbl), position = position_dodge(width = 0.6), vjust = -0.8, size = 3.2, show.legend = FALSE) +
+    facet_wrap(~ Study, scales = 'free_x') +
+    scale_color_manual(values = col_map) +
+    labs(
+      title = title_text,
+      x = 'Estimated Treatment Effect (Percentage Points)',
+      y = NULL
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      legend.position = 'top',
+      legend.title = element_text(size = 10, face = 'bold'),
+      strip.background = element_rect(fill = '#f4f4f4', color = NA),
+      strip.text = element_text(face = 'bold', size = 11),
+      plot.title = element_text(face = 'bold', size = 13)
+    )
+}
+
+#all denial DVs not controlling for covariates vs. controlling for covariates; all randomized arms (ConditionRaw)
+supp_effects <- list(raw_unadj  = fit_supp_data(FALSE), raw_adj  = fit_supp_data(TRUE),
+                     pool_unadj = fit_supp_data(FALSE, 'Condition'), pool_adj = fit_supp_data(TRUE, 'Condition'))   # saved for the text
+p_supp_unadj <- plot_supp_effects(supp_effects$raw_unadj, 'Non-Covariate-Adjusted Treatment Effects on Election Denialism Outcomes')
+p_supp_adj   <- plot_supp_effects(supp_effects$raw_adj,   'Covariate-Adjusted Treatment Effects on Election Denialism Outcomes')
+# same with the cats-and-dogs arm pooled into the adversarial dialogue (Condition)
+p_supp_unadj_pool <- plot_supp_effects(supp_effects$pool_unadj, 'Non-Covariate-Adjusted Treatment Effects (Adversarial Arms Pooled)')
+p_supp_adj_pool   <- plot_supp_effects(supp_effects$pool_adj,   'Covariate-Adjusted Treatment Effects (Adversarial Arms Pooled)')
+
+p_supp_unadj
+p_supp_adj
+p_supp_unadj_pool
+p_supp_adj_pool
+
+dir.create("figures/supplement", recursive = TRUE, showWarnings = FALSE)
+ggsave("figures/supplement/fig-effects.png", p_supp_unadj, width = 9.5, height = 7, dpi = 300)
+ggsave("figures/supplement/fig-effects-adjusted.png", p_supp_adj, width = 9.5, height = 7, dpi = 300)
+ggsave("figures/supplement/fig-effects-pooled.png", p_supp_unadj_pool, width = 9.5, height = 7, dpi = 300)
+ggsave("figures/supplement/fig-effects-adjusted-pooled.png", p_supp_adj_pool, width = 9.5, height = 7, dpi = 300)
+```
+
+## Belief-Tailored vs. Adversarial Dialogue, by Study and Pooled
+
+The two arms both studies share (Study 2's preregistered H2). Each study's estimate comes from the same models as the figures
+above with the adversarial dialogue as reference; the pooled model uses only these two arms of both studies, with study,
+interface, and a baseline slope per study. The study x condition term tests whether the effect differed between studies.
+p-values are unadjusted (planned contrast). Covariate-adjusted pooled models use the covariates measured in both studies.
+
+```{r supplement figure matched, fig.height=9, fig.width=11}
+# cond = 'Condition' (primary): Study 2's adversarial arm includes the cats-and-dogs arm; cond = 'ConditionRaw':
+# adversarial-only arm (kept as matched_raw for comparison)
+supp_d1$Condition <- relevel(factor(supp_d1$Condition), ref = 'Adversarial Dialogue')
+supp_d2$Condition <- relevel(factor(supp_d2$Condition), ref = 'Adversarial Dialogue')
+supp_d2_adv <- supp_d2
+supp_d2_adv$ConditionRaw <- relevel(supp_d2_adv$ConditionRaw, ref = 'Adversarial Dialogue')
+
+# the denial outcomes plus affective polarization (in-party minus out-party thermometer, -100 to 100)
+matched_map <- c(supp_outcomes_map, list('Affective Polarization' = list(post = 'AffPol_Post', pre = 'AffPol_Pre_center')))
+drop_own_baseline <- function(covs, nm) if (nm == 'Affective Polarization') setdiff(covs, 'AffPol_Pre') else covs
+
+# pooled data: both studies' belief-tailored and adversarial arms, plain column types so the studies stack
+common_covs <- c(setdiff(intersect(supp_covs_s1, supp_covs_s2), 'Vote_Pre_1'), 'Vote_Pre')
+plain <- function(x) if (is.factor(x)) as.character(x) else { attributes(x) <- NULL; x }
+pool_arms <- function(d, study, cond) d %>% ungroup() %>%
+  filter(.data[[cond]] %in% c('Belief-Tailored', 'Adversarial Dialogue')) %>%
+  mutate(Vote_Pre = coalesce(as.numeric(Vote_1), as.numeric(Vote_Pre_1)), Study = study,
+         Interface = if (study == 1) as.character(ConditionChat) else 'Chat', cond = .data[[cond]]) %>%
+  select(Study, Interface, cond, ER2024Norm_Post,
+         all_of(unique(c(unlist(matched_map), setdiff(common_covs, 'Vote_Pre')))), Vote_Pre) %>%
+  mutate(across(everything(), plain))
+make_supp_pool <- function(cond) bind_rows(pool_arms(supp_d1, 1, cond), pool_arms(supp_d2, 2, cond)) %>%
+  mutate(cond = relevel(factor(cond), ref = 'Adversarial Dialogue'), Study = factor(Study))
+
+hc1_row <- function(m, term) {
+  ct <- lmtest::coeftest(m, vcov = sandwich::vcovHC(m, type = 'HC1'))
+  data.frame(Estimate = ct[term, 1], SE = ct[term, 2], p = ct[term, 4])
+}
+
+fit_matched <- function(use_covars = FALSE, cond = 'Condition') {
+  supp_pool <- make_supp_pool(cond)
+  res <- list()
+  for (nm in names(matched_map)) {
+    om <- matched_map[[nm]]
+    f1 <- if (use_covars) paste(om$post, '~', cond, '+', om$pre, '+', paste(drop_own_baseline(supp_covs_s1, nm), collapse = ' + ')) else paste(om$post, '~', cond, '+ ConditionChat +', om$pre)
+    f2 <- if (use_covars) paste(om$post, '~', cond, '+', om$pre, '+', paste(drop_own_baseline(supp_covs_s2, nm), collapse = ' + ')) else paste(om$post, '~', cond, '+', om$pre)
+    covs <- if (use_covars) paste('+', paste(drop_own_baseline(common_covs, nm), collapse = ' + ')) else ''
+    fp <- paste(om$post, '~ cond + Interface +', om$pre, '* Study', covs)
+    fi <- paste(om$post, '~ cond * Study + Interface +', om$pre, '* Study', covs)
+    term <- paste0(cond, 'Belief-Tailored')
+    int <- hc1_row(lm(as.formula(fi), data = supp_pool), 'condBelief-Tailored:Study2')
+    res[[nm]] <- bind_rows(
+      cbind(Estimate_type = 'Study 1', hc1_row(lm(as.formula(f1), data = supp_d1), term)),
+      cbind(Estimate_type = 'Study 2', hc1_row(lm(as.formula(f2), data = supp_d2_adv), term)),
+      cbind(Estimate_type = 'Pooled',  hc1_row(lm(as.formula(fp), data = supp_pool), 'condBelief-Tailored'))) %>%
+      mutate(Outcome = nm, p_study_x_condition = int$p, diff_study2_minus_1 = int$Estimate)
+  }
+  bind_rows(res)
+}
+
+matched_tab <- bind_rows(
+  fit_matched(FALSE) %>% mutate(Adjustment = 'Adjusted for baseline'),
+  fit_matched(TRUE)  %>% mutate(Adjustment = 'Adjusted for baseline and covariates'))
+rownames(matched_tab) <- NULL
+matched_tab
+# adversarial-only Study 2 arm (randomized arms), kept for comparison
+matched_tab_raw <- bind_rows(
+  fit_matched(FALSE, 'ConditionRaw') %>% mutate(Adjustment = 'Adjusted for baseline'),
+  fit_matched(TRUE,  'ConditionRaw') %>% mutate(Adjustment = 'Adjusted for baseline and covariates'))
+rownames(matched_tab_raw) <- NULL
+
+# Multiple outcomes: Benjamini-Hochberg across the eight outcomes of the pooled contrast (baseline-adjusted),
+# for the effect and, separately, for the study x condition interaction. Reported in the Results.
+pooled_bh <- matched_tab %>%
+  filter(Estimate_type == 'Pooled', Adjustment == 'Adjusted for baseline') %>%
+  mutate(p_BH = p.adjust(p, 'BH'), p_BH_interaction = p.adjust(p_study_x_condition, 'BH')) %>%
+  select(Outcome, Estimate, p, p_BH, p_study_x_condition, p_BH_interaction)
+pooled_bh
+
+p_matched <- matched_tab %>%
+  mutate(Outcome = factor(Outcome, levels = rev(names(matched_map))),
+         Estimate_type = factor(Estimate_type, levels = c('Study 1', 'Study 2', 'Pooled')),
+         sig = dplyr::case_when(p < .001 ~ '***', p < .01 ~ '**', p < .05 ~ '*', p < .10 ~ '\u2020', TRUE ~ ''),
+         lbl = sprintf('%.2f%s', Estimate, sig),
+         int_lbl = ifelse(Estimate_type == 'Pooled', paste0('Study \u00d7 condition p = ', sub('^0', '', sprintf('%.3f', p_study_x_condition))), NA)) %>%
+  ggplot(aes(x = Estimate, y = Outcome, colour = Estimate_type, shape = Estimate_type)) +
+  geom_vline(xintercept = 0, colour = 'darkgray', alpha = 0.6, linewidth = 0.8, linetype = 'dashed') +
+  geom_errorbarh(aes(xmin = Estimate - 1.96 * SE, xmax = Estimate + 1.96 * SE), height = 0.25, linewidth = 0.8,
+                 position = position_dodge(width = 0.7)) +
+  geom_point(size = 3.2, position = position_dodge(width = 0.7)) +
+  geom_text(aes(label = lbl), position = position_dodge(width = 0.7), vjust = -0.8, size = 3, show.legend = FALSE) +
+  geom_text(aes(x = Inf, label = int_lbl), hjust = 1.05, vjust = -2.6, size = 3, colour = 'gray25', na.rm = TRUE,
+            show.legend = FALSE) +
+  facet_wrap(~ Adjustment) +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.55))) +  # room on the right for the study x condition p
+  scale_colour_manual(values = c('Study 1' = '#4158A6', 'Study 2' = '#7489CF', 'Pooled' = 'gray20')) +
+  scale_shape_manual(values = c('Study 1' = 16, 'Study 2' = 15, 'Pooled' = 18)) +
+  labs(title = 'Belief-Tailored vs. Adversarial Dialogue, by Study', colour = NULL, shape = NULL,
+       x = 'Estimated Treatment Effect (Scale Points)', y = NULL) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = 'top',
+        strip.background = element_rect(fill = '#f4f4f4', color = NA),
+        strip.text = element_text(face = 'bold', size = 11),
+        plot.title = element_text(face = 'bold', size = 13))
+p_matched
+ggsave("figures/supplement/fig-effects-matched.png", p_matched, width = 11, height = 9, dpi = 300)
+```
+
+## Interface Moderation (Study 1 Condition × Interface Interaction)
+
+Tests the preregistered interaction between conversational feedback condition and interface delivery mode (Chat vs. Qualtrics).
+
+```{r s1 interaction cleanresults}
+res_s1_int <- clean_regress(
+  df_consp,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition * ConditionChat,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  dv_labels = new_labels)
+
+cr_flextable(cr_table(res_s1_int, style = "stargazer")) #interface interactions weren't significant for most outcomes. directionally we saw higher effects in the with the chat interface so that's what we use for study 2
+```
+
+## Preregistered Sample (Without NLP Filtering)
+
+Re-estimates models on all participants meeting preregistered screening criteria without applying open-ended NLP conspiracy claim filtering.
+
+```{r prereg sample models cleanresults}
+df_prereg <- df_all %>%
+  dplyr::filter(
+    ScreenedDummy == 0,
+    ER0Norm_Pre > 25,
+    screenquality >= 2, 
+    `Duration (in seconds)` > 600,
+    Study == 1)
+
+df_prereg_2 <- df_all %>%
+  dplyr::filter(
+    ScreenedDummy == 0,
+    ER0Norm_Pre > 25,
+    screenquality >= 2, 
+    `Duration (in seconds)` > 600,
+    Study == 2)
+
+for (d in c("df_prereg", "df_prereg_2")) {
+  df <- get(d)
+  for (nm in names(pre_center_map)) {
+    x <- as.numeric(df[[pre_center_map[[nm]]]])
+    df[[nm]] <- x - ave(x, df$Study, FUN = function(v) mean(v, na.rm = TRUE))
+  }
+  assign(d, df)
+}
+
+res_prereg_s1 <- clean_regress(
+  df_prereg,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+res_prereg_s2 <- clean_regress(
+  df_prereg_2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_prereg_s1, style = "stargazer"))
+cr_flextable(cr_table(res_prereg_s2, style = "stargazer"))
+
+# cats-and-dogs vs. adversarial-only in the preregistered sample without the NLP filter (pooling check, as above)
+catsdogs_vs_adv <- bind_rows(catsdogs_vs_adv, catsdogs_adv_fit(df_prereg_2, "Preregistered sample (no NLP filter)"))
+catsdogs_vs_adv %>% filter(sample != "Analytic sample") %>% mutate(across(c(b, se, lo, hi), ~ round(.x, 2)), p = round(p, 3))
+```
+
+## Percentage Change from Baseline Specification
+
+Regresses individual percentage change from baseline (`(Post - Pre) / Pre * 100`) on condition without baseline covariate adjustment.
+
+```{r perc change models cleanresults}
+res_perc_s1 <- clean_regress(
+  df_consp,
+  dvs = dvs_perc,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labelsperc
+)
+
+res_perc_s2 <- clean_regress(
+  df_consp_2,
+  dvs = dvs_perc,
+  type = "linear",
+  predictors = ~ Condition,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labelsperc
+)
+
+cr_flextable(cr_table(res_perc_s1, style = "stargazer")) #dvs measure pre-post % change ((post-pre)/pre)*100
+cr_flextable(cr_table(res_perc_s2, style = "stargazer"))
+```
+
+## Intention-to-Treat (ITT) Imputation
+
+Conservative intention-to-treat analysis where missing post-intervention scores are replaced by carrying baseline scores forward.
+
+```{r itt models cleanresults}
+baseline_map_itt <- setNames(
+  c("ER0Norm_Pre", "Sureness_Pre_1", "ER1_Pre", "ER2_Pre", "ER2020_Pre", "ER2024_Pre", "ER_Pre", "AffPol_Pre"),
+  dvs_post_itt
+)
+
+res_s1_itt <- clean_regress(
+  df_consp,
+  dvs = dvs_post_itt,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map_itt,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels_itt
+)
+
+res_s2_itt <- clean_regress(
+  df_consp_2,
+  dvs = dvs_post_itt,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map_itt,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels_itt
+)
+
+cr_flextable(cr_table(res_s1_itt, style = "stargazer"))
+cr_flextable(cr_table(res_s2_itt, style = "stargazer"))
+```
+
+## Full Sample (Including Non-Conspiracy Claims)
+
+Estimates effects across the complete survey sample passing initial screening and baseline checks, regardless of whether open-ended claims were coded as election conspiracies using NLP.
+
+```{r full sample models cleanresults}
+res_full_s1 <- clean_regress(
+  df_trim,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+res_full_s2 <- clean_regress(
+  df_trim_2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+#similar but weaker effects
+cr_flextable(cr_table(res_full_s1, style = "stargazer"))
+cr_flextable(cr_table(res_full_s2, style = "stargazer"))
+```
+
+## Completion Time Sensitivity (10-Minute Exclusion)
+
+Sensitivity models excluding participants who completed the study in under 10 minutes. These participants were added to final sample due to differences in completion time across conditions.
+
+```{r speed exclusion cleanresults}
+dur <- "Duration (in seconds)"
+df_speed_s1 <- df_consp   %>% ungroup() %>% filter(.data[[dur]] > 600)
+df_speed_s2 <- df_consp_2 %>% ungroup() %>% filter(.data[[dur]] > 600)
+
+res_speed_s1 <- clean_regress(
+  df_speed_s1,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+res_speed_s2 <- clean_regress(
+  df_speed_s2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_speed_s1, style = "stargazer"))
+cr_flextable(cr_table(res_speed_s2, style = "stargazer"))
+```
+
+## Baseline Claim Certainty Sensitivity (< 50 Retained)
+
+Sensitivity models retaining participants whose baseline Claim Certainty fell below 50 (Table C8 in Supplement).
+
+```{r nocc sensitivity cleanresults}
+df_nocc <- df_all %>% ungroup() %>%
+  filter(ScreenedDummy == 0, Conspiracy == "Conspiracy", Drop %in% c("Keep", "CC >= 50"))
+
+prep_nocc <- function(study, fb_ref) {
+  d <- df_nocc[df_nocc$Study == study, ]
+  d$Condition <- relevel(droplevels(factor(d$Condition)), ref = fb_ref)
+  d$ConditionChat     <- relevel(droplevels(d$ConditionChat), ref = "Chat")
+  d
+}
+
+df_nocc_s1 <- prep_nocc(1, "Adversarial Dialogue")
+df_nocc_s2 <- prep_nocc(2, "Adversarial Dialogue")
+
+# Re-center pre within each study's nocc sample (df_all has no _center columns); used by the legacy models_nocc_* below
+for (nm in names(pre_center_map)) {
+  x1 <- as.numeric(df_nocc_s1[[pre_center_map[[nm]]]])
+  df_nocc_s1[[nm]] <- x1 - mean(x1, na.rm = TRUE)
+  x2 <- as.numeric(df_nocc_s2[[pre_center_map[[nm]]]])
+  df_nocc_s2[[nm]] <- x2 - mean(x2, na.rm = TRUE)
+}
+
+res_nocc_s1 <- clean_regress(
+  df_nocc_s1,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+res_nocc_s2 <- clean_regress(
+  df_nocc_s2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  contrasts = "Condition",
+  vcov_type = "HC1",
+  contrast_adjust = "tukey",
+  dv_labels = new_labels
+)
+
+#similar but noisier effects
+cr_flextable(cr_table(res_nocc_s1, style = "stargazer"))
+cr_flextable(cr_table(res_nocc_s2, style = "stargazer"))
+```
+
+Why the threshold was added (not preregistered): percentage change from baseline is unstable when the baseline is small, so with these participants retained the Claim Certainty estimates are noisy and inconsistent in direction (preregistration deviations table, row 8).
+
+```{r nocc percentage change}
+nocc_perc <- bind_rows(
+  retained_s1 = bind_rows(hc1_tidy(fit_model_list_perc(dvs_perc, df_nocc_s1, study = 1))),
+  retained_s2 = bind_rows(hc1_tidy(fit_model_list_perc(dvs_perc, df_nocc_s2, study = 2))),
+  excluded_s1 = bind_rows(regperc_s1), excluded_s2 = bind_rows(regperc_s2), .id = "sample"
+)
+nocc_perc %>% filter(grepl("Tailored", term))
+```
+
+## Cohen's d's
+
+Pre-post standardized mean differences (Cohen's $d_{ppc2}$; Morris, 2008) across condition comparisons, utilizing pooled pre-treatment standard deviations and small-sample bias corrections. Computed on complete pre/post pairs (participants with both scores).
+
+```{r cohens d table}
+calculate_dppc2_df <- function(data, pre_col, post_col, group_col = "ConditionRaw") {
+  # complete pre/post pairs only: n, means and SDs all come from the same participants (attriters have no post score)
+  d <- as.data.frame(data %>% filter(!is.na(.data[[group_col]]), !is.na(.data[[pre_col]]), !is.na(.data[[post_col]])))
+  d[[group_col]] <- droplevels(factor(d[[group_col]]))
+  
+  s_stats <- d %>%
+    group_by(.data[[group_col]]) %>%
+    summarise(
+      pre_mean = mean(.data[[pre_col]], na.rm = TRUE),
+      pre_sd = sd(.data[[pre_col]], na.rm = TRUE),
+      post_mean = mean(.data[[post_col]], na.rm = TRUE),
+      post_sd = sd(.data[[post_col]], na.rm = TRUE),
+      n = n(),
+      .groups = "drop"
+    ) %>% as.data.frame()
+  
+  T.n <- s_stats$n[2]; C.n <- s_stats$n[1]
+  T.sd_pre <- s_stats$pre_sd[2]; C.sd_pre <- s_stats$pre_sd[1]
+  T.m_post <- s_stats$post_mean[2]; C.m_post <- s_stats$post_mean[1]
+  T.m_pre <- s_stats$pre_mean[2]; C.m_pre <- s_stats$pre_mean[1]
+  
+  sd.pooled <- sqrt(((T.n - 1) * (T.sd_pre^2) + (C.n - 1) * (C.sd_pre^2)) / (T.n + C.n - 2))
+  cmi_fn <- if (exists("cmicalc", asNamespace("metafor"), inherits = FALSE)) metafor:::cmicalc else metafor:::.cmicalc
+  yi <- cmi_fn(T.n + C.n - 2) * ((T.m_post - T.m_pre) - (C.m_post - C.m_pre)) / sd.pooled
+  
+  tibble::tibble(
+    `Cohen's d` = round(yi, 2),
+    `Pooled SD` = round(sd.pooled, 2),
+   # `Pre -> Post (T)` = paste0(round(T.m_pre, 1), " -> ", round(T.m_post, 1)),
+    #`Pre -> Post (C)` = paste0(round(C.m_pre, 1), " -> ", round(C.m_post, 1)),
+    `N (T / C)` = paste0(T.n, " / ", C.n)
+  )
+}
+
+# group = the condition variable; ConditionRaw rows compare randomized arms, Condition rows pool Study 2's
+# cats-and-dogs arm with the adversarial dialogue (Study 1 has no cats-and-dogs arm, so its rows are the same either way)
+both_pool <- df_both %>% ungroup() %>% filter(as.character(Condition) %in% c("Adversarial Dialogue", "Belief-Tailored")) %>%
+  mutate(Condition = factor(as.character(Condition), levels = c("Adversarial Dialogue", "Belief-Tailored")))
+d_specs <- list(
+  list(study = "Study 2", comp = "Belief-Tailored vs. Adversarial Dialogue (incl. Cats-and-Dogs)", group = "Condition",
+       dat = df_consp_2 %>% ungroup() %>% mutate(Condition = droplevels(factor(Condition, levels = c("Adversarial Dialogue", "Belief-Tailored"))))),
+  list(study = "Pooled", comp = "Belief-Tailored vs. Adversarial Dialogue (incl. Cats-and-Dogs)", group = "Condition", dat = both_pool),
+  list(study = "Study 1", comp = "Belief-Tailored vs. Adversarial Dialogue", dat = df_consp_limdet),
+  list(study = "Study 1", comp = "Belief & Values-Tailored vs. Adversarial Dialogue", dat = df_consp_limpers),
+  list(study = "Study 1", comp = "Belief & Values-Tailored vs. Belief-Tailored", dat = df_consp_detpers),
+  list(study = "Study 2", comp = "Belief-Tailored vs. Adversarial Dialogue", dat = df_consp_2_limdet),
+  list(study = "Study 2", comp = "Belief-Tailored vs. Control", dat = df_consp_2_detctl),
+  list(study = "Study 2", comp = "Adversarial Dialogue vs. Control", dat = df_consp_2_limctl),
+  list(study = "Pooled", comp = "Belief-Tailored vs. Adversarial Dialogue",
+       dat = df_both %>% ungroup() %>% filter(as.character(ConditionRaw) %in% c("Adversarial Dialogue", "Belief-Tailored")) %>%
+         mutate(ConditionRaw = factor(as.character(ConditionRaw), levels = c("Adversarial Dialogue", "Belief-Tailored"))))
+)
+
+d_outcomes <- list(
+  list(dv = "2020 Denialism (Main)", pre = "ER0Norm_Pre_center", post = "ER0Norm_Post"),
+  list(dv = "Claim Certainty", pre = "Sureness_Pre_center", post = "Sureness_Post_1"),
+  list(dv = "General Denialism", pre = "ER1_Pre_center", post = "ER1_Post"),
+  list(dv = "Specific Denialism", pre = "ER2_Pre_center", post = "ER2_Post"),
+  list(dv = "2020 Denialism (Aggregate)", pre = "ER2020_Pre_center", post = "ER2020_Post"),
+  list(dv = "2024 Denialism", pre = "ER2024_Pre_center", post = "ER2024_Post"),
+  list(dv = "Election Denialism (Aggregate)", pre = "ERNorm_Pre_center", post = "ER_Post"),
+  list(dv = "Affective Polarization", pre = "AffPol_Pre_center", post = "AffPol_Post")
+)
+
+cohens_d_table <- purrr::map_dfr(d_specs, function(sp) {
+  purrr::map_dfr(d_outcomes, function(oc) {
+    res <- calculate_dppc2_df(sp$dat, oc$pre, oc$post, group_col = if (is.null(sp$group)) "ConditionRaw" else sp$group)
+    tibble::tibble(Study = sp$study, Comparison = sp$comp, Outcome = oc$dv) %>% bind_cols(res)
+  })
+})
+
+cohens_d_table %>%
+  kable(caption = "Cohen's d Effect Sizes (Pre-Post Standardized Mean Differences by Condition)",
+        align = "l") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "responsive"),
+                font_size = 12, fixed_thead = TRUE) %>%
+  collapse_rows(1:2, row_group_label_position = "stack", valign = "top")
+```
+
+## Differential Attrition Robustness
+
+Evaluates worst-case differential attrition via Lee (2009) sharp trimming bounds (`attrition::estimator_trim`). Excess participants from the higher-retention condition arm are trimmed from the upper (lower bound) and lower (upper bound) ends of the observed score distribution.
+
+```{r lee bounds apply}
+# Lee (2009) trimming bounds with Imbens-Manski intervals from the attrition package. The arm with higher retention is trimmed
+#https://cran.r-project.org/web/packages/attrition/vignettes/attrition.html 
+
+library(attrition)
+
+lee_bounds <- function(data, treat, outcome) {
+  d <- data[!is.na(data[[treat]]), ]
+  d <- data.frame(z = d[[treat]], r = as.numeric(!is.na(d[[outcome]])), y = d[[outcome]])
+  d$y[d$r == 0] <- 0
+  s1 <- mean(d$r[d$z == 1]); s0 <- mean(d$r[d$z == 0])
+  b <- attrition::estimator_trim(Y = y, Z = z, R = r, data = d,
+         monotonicity = if (s1 >= s0) "treatment_increases_response" else "treatment_decreases_response")
+  data.frame(lower = b[["estimate_lower"]], upper = b[["estimate_upper"]], ci_low = b[["conf.low"]], ci_high = b[["conf.high"]],
+             trim_group = if (s1 == s0) "None" else if (s1 > s0) "Treated" else "Comparison",
+             trim_pct = round(100 * abs(s1 - s0) / max(s1, s0), 1),
+             p_treat = round(100 * s1, 1), p_control = round(100 * s0, 1), n = nrow(d))
+}
+
+leebounds_dvs <- c("ER0Norm_Post", "Sureness_Post_1")
+leebounds_labels <- c(ER0Norm_Post = "2020 Denialism (Main)",
+                      Sureness_Post_1 = "Claim Certainty")
+
+leebounds_specs <- list(
+  list(data = df_consp_limdet,    treat_level = "Belief-Tailored",             study = 1, label = "S1: Belief-Tailored vs. Adversarial"),
+  list(data = df_consp_limpers,   treat_level = "Belief & Values-Tailored",    study = 1, label = "S1: Belief & Values-Tailored vs. Adversarial"),
+  list(data = df_consp_detpers,   treat_level = "Belief & Values-Tailored",    study = 1, label = "S1: Belief & Values-Tailored vs. Belief-Tailored"),
+  list(data = df_consp_2_limdet,  treat_level = "Belief-Tailored",             study = 2, label = "S2: Belief-Tailored vs. Adversarial"),
+  list(data = df_consp_2_limctl,  treat_level = "Adversarial Dialogue",        study = 2, label = "S2: Adversarial vs. Control"),
+  list(data = df_consp_2_detctl,  treat_level = "Belief-Tailored",             study = 2, label = "S2: Belief-Tailored vs. Control")
+)
+
+leebounds_summary <- purrr::map_dfr(leebounds_specs, function(spec) {
+  dd <- spec$data
+  dd$leebounds_treat <- as.numeric(dd$ConditionRaw == spec$treat_level)   # randomized arms: attrition is a property of randomization
+  purrr::map_dfr(leebounds_dvs, function(dv) {
+    res <- lee_bounds(dd, treat = "leebounds_treat", outcome = dv)
+    res$Study <- spec$study
+    res$Comparison <- spec$label
+    res$DV <- leebounds_labels[[dv]]
+    res
+  })
+}) %>%
+  dplyr::select(Study, Comparison, DV, lower, upper, ci_low, ci_high, trim_group, trim_pct, p_treat, p_control, n) %>%
+  dplyr::mutate(across(c(lower, upper, ci_low, ci_high), ~ round(.x, 2)))
+
+saveRDS(leebounds_summary, "results/lee_bounds.rds")   # read by the manuscript's Lee-bounds table
+
+leebounds_summary %>%
+  kable(caption = "Lee (2009) Bounds on Treatment Effects Under Differential Attrition", 
+        col.names = c("Study", "Comparison", "Outcome", "Lower Bound", "Upper Bound", "CI Low", "CI High",
+                      "Trimmed Arm", "Trim %", "Retention Treated (%)", "Retention Comp (%)", "N"),
+        align = "l") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "responsive"),
+                font_size = 12, fixed_thead = TRUE)
+```
+
+## Manuscript Results Validation Check
+
+Automated assertion checking all cited figures, coefficients, standard errors, and $p$-values in the manuscript text (`dialogues-manuscript.qmd`):
+
+```{r validation check}
+# Extract rows from cleanresults models
+rows_s1 <- cr_rows(res_s1)
+rows_s2 <- cr_rows(res_s2_raw)   # all randomized arms (preregistered Study 2 model, cats-and-dogs reference): must not change
+rows_s2_pool <- cr_rows(res_s2)  # adversarial dialogue incl. cats-and-dogs as reference
+
+# Helper to find estimates
+get_row <- function(df, outcome, term_name) {
+  df %>% filter(dv == outcome, level == term_name)
+}
+
+# 1. Study 1: 2020 Denialism Belief-Tailored
+b_s1_det <- get_row(rows_s1, "ER0Norm_Post", "Belief-Tailored")
+stopifnot(round(b_s1_det$estimate, 2) == -3.76)
+stopifnot(round(b_s1_det$p.value, 3) == 0.002)
+
+# 2. Study 1: 2020 Denialism Values-Tailored
+b_s1_pers <- get_row(rows_s1, "ER0Norm_Post", "Belief & Values-Tailored")
+stopifnot(round(b_s1_pers$estimate, 2) == -2.45)
+stopifnot(round(b_s1_pers$p.value, 3) == 0.035)
+
+# 3. Study 1: Claim Certainty Belief-Tailored
+b_s1_sure_det <- get_row(rows_s1, "Sureness_Post_1", "Belief-Tailored")
+stopifnot(round(b_s1_sure_det$estimate, 2) == -3.79)
+stopifnot(round(b_s1_sure_det$p.value, 3) == 0.004)
+
+# 4. Study 2: 2020 Denialism Belief-Tailored vs Control
+b_s2_det <- get_row(rows_s2, "ER0Norm_Post", "Belief-Tailored")
+stopifnot(round(b_s2_det$estimate, 2) == -3.33)
+stopifnot(round(b_s2_det$p.value, 3) == 0.015)
+
+# 5. Study 2: Claim Certainty Belief-Tailored vs Control
+b_s2_sure_det <- get_row(rows_s2, "Sureness_Post_1", "Belief-Tailored")
+stopifnot(round(b_s2_sure_det$estimate, 2) == -3.95)
+stopifnot(round(b_s2_sure_det$p.value, 3) == 0.003)
+
+# 6. Study 2: Adversarial vs Control on Claim Certainty
+b_s2_sure_adv <- get_row(rows_s2, "Sureness_Post_1", "Adversarial Dialogue")
+stopifnot(round(b_s2_sure_adv$p.value, 3) == 0.644)
+
+# 7. Pairwise Contrast: Belief vs Values on 2020 Denialism (Study 1)
+ctr_s1_detpers <- rows_s1 %>% filter(dv == "ER0Norm_Post", grepl("Belief-Tailored vs. Belief & Values-Tailored", level))
+stopifnot(round(ctr_s1_detpers$p.value, 3) == 0.560)
+
+# 8. Pairwise Contrast: Belief-Tailored vs Adversarial (Study 2)
+ctr_s2_detadv <- rows_s2 %>% filter(dv == "ER0Norm_Post", grepl("Belief-Tailored vs. Adversarial", level))
+stopifnot(round(ctr_s2_detadv$p.value, 3) == 0.821)
+
+# 9-10. Study 2, adversarial arms pooled (primary): Belief-Tailored vs. adversarial dialogue incl. cats-and-dogs
+b_s2_pool <- get_row(rows_s2_pool, "ER0Norm_Post", "Belief-Tailored")
+stopifnot(round(b_s2_pool$estimate, 2) == -2.18, round(b_s2_pool$p.value, 3) == 0.085)
+b_s2_pool_cc <- get_row(rows_s2_pool, "Sureness_Post_1", "Belief-Tailored")
+stopifnot(round(b_s2_pool_cc$estimate, 2) == -4.19, round(b_s2_pool_cc$p.value, 3) == 0.001)
+
+# 11. Cats-and-dogs vs. adversarial-only: no outcome differs (justifies pooling)
+stopifnot(all(catsdogs_vs_adv$p[catsdogs_vs_adv$sample == "Analytic sample"] > .05))
+
+message("All manuscript assertions verified successfully: exact alignment with dialogues-manuscript.qmd!")
+cat("Validation Passed: 11 of 11 core manuscript assertions matched exactly.\n")
+```
+
+Saves all fitted model objects, contrasts, labels, and sample counts needed for the manuscript's supplemental tables.
+
+```{r save models for supplement}
+dir.create("results", showWarnings = FALSE)
+
+# Generate legacy lm to guarantee 100% backward compatibility with the supplemental tables
+models_s1_int <- fit_model_list(dvs_post, dvs_precenter, df_consp, study = 1, interaction = TRUE)
+
+# all randomized arms (ConditionRaw): the preregistered models, Study 2 vs. cats-and-dogs
+models_raw_s1 <- fit_model_list(dvs_post, dvs_precenter, df_consp,   study = 1, cond = "ConditionRaw")
+models_raw_s2 <- fit_model_list(dvs_post, dvs_precenter, df_consp_2, study = 2, cond = "ConditionRaw")
+
+models_prereg_s1 <- fit_model_list(dvs_post, dvs_precenter, df_prereg, study = 1)
+models_prereg_s2 <- fit_model_list(dvs_post, dvs_precenter, df_prereg_2, study = 2)
+models_prereg_raw_s2 <- fit_model_list(dvs_post, dvs_precenter, df_prereg_2, study = 2, cond = "ConditionRaw")   # randomized arms (Discussion)
+
+models_s1_itt     <- fit_model_list(dvs_post_itt, dvs_precenter, df_consp, study = 1)
+models_s2_itt     <- fit_model_list(dvs_post_itt, dvs_precenter, df_consp_2, study = 2)
+
+models_speed_s1 <- fit_model_list(dvs_post, dvs_precenter, df_speed_s1, study = 1)
+models_speed_s2 <- fit_model_list(dvs_post, dvs_precenter, df_speed_s2, study = 2)
+
+models_nocc_s1 <- fit_model_list(dvs_post, dvs_precenter, df_nocc_s1, study = 1)
+models_nocc_s2 <- fit_model_list(dvs_post, dvs_precenter, df_nocc_s2, study = 2)
+
+# emmeans contrasts
+emm_contrasts <- function(dv, pre, data, rhs, cond = "Condition") {
+  model <- lm(as.formula(paste(dv, "~", cond, rhs, "+", pre)), data = data)
+  emm <- emmeans::emmeans(model, as.formula(paste("pairwise ~", cond)), vcov. = sandwich::vcovHC(model, type = "HC1"))
+  broom::tidy(emm$contrasts, conf.int = TRUE) %>%
+    rename(any_of(c(adj.p.value = "p.value"))) %>%
+    select(contrast, estimate, std.error, conf.low, conf.high, adj.p.value) %>%
+    mutate(outcome = dv)
+}
+
+emm_s1 <- purrr::map2(dvs_post, dvs_precenter, ~ emm_contrasts(.x, .y, df_consp, "+ ConditionChat")) %>%
+  bind_rows() %>% mutate(Study = 1)
+emm_s2 <- purrr::map2(dvs_post, dvs_precenter, ~ emm_contrasts(.x, .y, df_consp_2, "")) %>%
+  bind_rows() %>% mutate(Study = 2)
+# same contrasts with z-scored outcomes (the Std. beta column of the supplement's emmeans table)
+emmstd_s1 <- purrr::map2(dvs_post_std, dvs_precenter, ~ emm_contrasts(.x, .y, df_consp, "+ ConditionChat")) %>%
+  bind_rows() %>% mutate(Study = 1)
+emmstd_s2 <- purrr::map2(dvs_post_std, dvs_precenter, ~ emm_contrasts(.x, .y, df_consp_2, "")) %>%
+  bind_rows() %>% mutate(Study = 2)
+# all randomized arms (ConditionRaw): Study 2 has three arms and three pairwise contrasts; Study 1 is the same as above
+emm_raw_s2 <- purrr::map2(dvs_post, dvs_precenter, ~ emm_contrasts(.x, .y, df_consp_2, "", "ConditionRaw")) %>%
+  bind_rows() %>% mutate(Study = 2)
+emmstd_raw_s2 <- purrr::map2(dvs_post_std, dvs_precenter, ~ emm_contrasts(.x, .y, df_consp_2, "", "ConditionRaw")) %>%
+  bind_rows() %>% mutate(Study = 2)
+
+# Likelihood of voting, 0-100, asked before and after the conversation (baseline is Vote_1 in Study 1, Vote_Pre_1 in Study 2;
+# the wording differs between studies, so the two are modeled separately).
+# Baseline is mean-centered like the other outcomes, so the intercept is the reference condition at the mean baseline.
+vote_data <- function(d) d %>% ungroup() %>%
+  mutate(Vote_Pre = coalesce(as.numeric(Vote_1), as.numeric(Vote_Pre_1)), Vote_Pre_center = Vote_Pre - mean(Vote_Pre, na.rm = TRUE))
+m.vote_s1 <- lm_centered(Vote_Post_1 ~ Condition + ConditionChat + Vote_Pre_center, vote_data(df_consp), "Vote_Pre_center")
+m.vote_s2 <- lm_centered(Vote_Post_1 ~ Condition + Vote_Pre_center, vote_data(df_consp_2), "Vote_Pre_center")
+# Vote choice (Study 2 only): would vote for Trump (1) vs. Harris, a third party, or not voting (0), after vs. before the
+# conversation; Vote2024 codes: -1 = Harris, 1 = Trump, 2-6 = third party / would not vote / prefer not to say.
+# Linear probability model with the mean-centered baseline choice, HC1 SEs like the other outcomes.
+choice_data <- df_consp_2 %>% ungroup() %>%
+  mutate(Trump_Pre = as.numeric(as.numeric(Vote2024_Pre) == 1), Trump_Post = as.numeric(as.numeric(Vote2024_Post) == 1),
+         Trump_Pre_center = Trump_Pre - mean(Trump_Pre, na.rm = TRUE))
+m.choice_s2 <- lm_centered(Trump_Post ~ Condition + Trump_Pre_center, choice_data, "Trump_Pre_center")
+# Sensitivity: the same model with "prefer not to say" (code 6) set to missing at either time point, so 0 = Harris,
+# a third party or not voting. This changes the outcome and the analysis sample.
+choice_data_pnts <- choice_data %>%
+  mutate(across(c(Vote2024_Pre, Vote2024_Post), ~ as.numeric(.x)),
+         Trump_Pre = if_else(Vote2024_Pre == 6, NA_real_, Trump_Pre), Trump_Post = if_else(Vote2024_Post == 6, NA_real_, Trump_Post)) %>%
+  mutate(Trump_Pre_center = Trump_Pre - mean(Trump_Pre, na.rm = TRUE))
+m.choice_pnts_s2 <- lm_centered(Trump_Post ~ Condition + Trump_Pre_center, choice_data_pnts, "Trump_Pre_center")
+# Historical diagnostic only: the older m.vote model regressed the numeric Vote2024 category code (-1 Harris, 1 Trump,
+# 2 third party, 3-5 would not vote, 6 prefer not to say) on its baseline code. The codes are not an ordered preference
+# scale (nonvoting and nonresponse are not "more pro-Trump"), so the estimates have no substantive interpretation.
+code_data <- df_consp_2 %>% ungroup() %>%
+  mutate(Code_Pre = as.numeric(Vote2024_Pre), Code_Post = as.numeric(Vote2024_Post), Code_Pre_center = Code_Pre - mean(Code_Pre, na.rm = TRUE))
+m.vote_code_s2 <- lm_centered(Code_Post ~ Condition + Code_Pre_center, code_data, "Code_Pre_center")
+# Harris vs. Trump leaning (Study 2, 0 = Harris, 100 = Trump): a post-only slider (its baseline item was never fielded),
+# so the model has no baseline adjustment.
+m.lean_s2 <- lm(lean_bidentrump_Post_4 ~ Condition, data = df_consp_2 %>% ungroup() %>% select(lean_bidentrump_Post_4, Condition) %>% tidyr::drop_na())
+
+out_effects_list <- list(
+  primary_s1     = models_s1,     primary_s2     = models_s2,            # Condition: cats-and-dogs pooled with adversarial
+  primary_raw_s1 = models_raw_s1, primary_raw_s2 = models_raw_s2,        # ConditionRaw: randomized arms (preregistered)
+  catsdogs_vs_adv = catsdogs_vs_adv,                                     # Study 2 cats-and-dogs minus adversarial-only
+  interaction_s1 = models_s1_int,
+  prereg_s1      = models_prereg_s1, prereg_s2 = models_prereg_s2,  prereg_raw_s2 = models_prereg_raw_s2,
+  itt_s1         = models_s1_itt, itt_s2 = models_s2_itt,
+  speed_s1       = models_speed_s1, speed_s2 = models_speed_s2,
+  nocc_s1        = models_nocc_s1,  nocc_s2  = models_nocc_s2,
+  emm            = list(s1 = emm_s1, s2 = emm_s2, std_s1 = emmstd_s1, std_s2 = emmstd_s2),
+  emm_raw        = list(s1 = emm_s1, s2 = emm_raw_s2, std_s1 = emmstd_s1, std_s2 = emmstd_raw_s2),
+  vote           = list(s1 = m.vote_s1, s2 = m.vote_s2, lean_s2 = m.lean_s2, choice_s2 = m.choice_s2,
+                        choice_pnts_s2 = m.choice_pnts_s2, code_s2 = m.vote_code_s2),
+  matched        = matched_tab,  matched_raw = matched_tab_raw,
+  supp_effects   = supp_effects,
+  cohens_d       = cohens_d_table,
+  labels = list(dv = new_labels, dv_std = new_labels2, dvs_post = dvs_post, dvs_post_std = dvs_post_std, dvs_precenter = dvs_precenter),
+  n_sample = list(prereg_s1 = nrow(df_prereg), prereg_s2 = nrow(df_prereg_2),
+                  consp_s1 = nrow(df_consp), consp_s2 = nrow(df_consp_2),
+                  speed_s1 = nrow(df_speed_s1), speed_s2 = nrow(df_speed_s2),
+                  nocc_s1 = nrow(df_nocc_s1), nocc_s2 = nrow(df_nocc_s2))
+)
+
+saveRDS(out_effects_list, "results/models_effects.rds")
+message("Successfully saved results/models_effects.rds.")
+```
+

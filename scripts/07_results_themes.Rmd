@@ -1,0 +1,299 @@
+---
+title: "07. Claim Themes and Sentiment"
+author: "Shaye"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float: true
+    toc_collapsed: false
+---
+
+Manuscript section "Efficacy is robust across conspiracy themes and shifting conversational sentiment": the distribution of participants' stated election claims by theme (GPT-coded, `02_llm_coding.R`), condition effects within each theme, and sentiment across conversation rounds. Produces `figures/fig-themes.png` and the supplement's sentiment figure.
+
+# Set Up
+
+```{r packages & wd, warning=FALSE, include=FALSE}
+rm(list=ls())
+options(scipen=1, digits=3)
+
+local({
+  if (!file.exists(".here") && !file.exists("../.here")) {
+    p <- tryCatch(rstudioapi::getSourceEditorContext()$path, error = function(e) "")
+    if (nzchar(p)) setwd(dirname(p))
+  }
+  here::i_am("scripts/07_results_themes.Rmd")
+})
+
+knitr::opts_knit$set(root.dir = here::here())  # relative paths (data/, results/, figures/) resolve to the repository root when knitting
+setwd(here::here())
+
+source(here::here("R", "setup.R"))   # packages, data, reference levels, palettes, outcome vectors
+report::report_system()
+
+df_both$ConditionRaw <- relevel(df_both$ConditionRaw, ref = "Control")
+df_both$Study <- as.factor(df_both$Study)
+```
+
+# Claim themes
+
+### Figure 3: Claim themes and effects by theme (`fig-themes`)
+
+```{r ellemr themes summary, fig.height=6, fig.width=12, warning=FALSE}
+
+df_convos <- df_convos %>% 
+  mutate(ConspiracyTheme_Main = if_else(ConspiracyTheme_Main == "Gibberish or Irrelevant", "Unrelated",ConspiracyTheme_Main)) 
+
+fig.themes <- df_convos %>% 
+  #filter(ConspiracyTheme_Main != "Unrelated" & ConspiracyTheme_Main != "Other") %>%
+  group_by(ConspiracyTheme_Main) %>%
+  summarise(count = n()) %>%
+  mutate(percentage = count / sum(count) * 100) %>%
+  
+  ggplot(aes(x = reorder(ConspiracyTheme_Main, percentage), y = percentage)) +
+  geom_bar(stat = "identity", fill = "#080E5B", color = NA) +  # Use stat="identity" to plot percentages
+  geom_text(aes(label = paste0(round(percentage, 2), "% (n=", count, ")")), hjust = -0.1, size = 4) + 
+  labs(x = "Conspiracy Type", y = "% of Total", title = "a) Election conspiracy themes") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  theme_classic() + 
+  coord_flip()
+#fig.themes
+
+
+df_theme_reg_in <- df_convos %>%
+  filter(!ConspiracyTheme_Main %in% c("Unrelated", "Other")) %>%
+  # pooled analysis condition: Study 2's cats-and-dogs arm ("Control") also completed the adversarial dialogue
+  mutate(
+    Condition = factor(
+      if_else(ConditionRaw == "Control", "Adversarial Dialogue", as.character(ConditionRaw)),
+      levels = c("Adversarial Dialogue", "Belief-Tailored", "Belief & Values-Tailored")
+    ),
+    StudyFactor = factor(Study),
+    ConspiracyTheme_Main = forcats::fct_infreq(ConspiracyTheme_Main)
+  )
+
+theme_outcomes <- tibble::tribble(
+  ~Outcome,          ~post,              ~pre,
+  "2020 Denialism",  "ER0Norm_Post",     "ER0Norm_Pre",
+  "Claim Certainty", "Sureness_Post_1",  "Sureness_Pre_1"
+)
+
+fit_theme_betas <- function(theme_level) {
+  d_sub <- df_theme_reg_in %>% filter(ConspiracyTheme_Main == theme_level)
+  purrr::pmap_dfr(theme_outcomes, function(Outcome, post, pre) {
+    fml <- as.formula(paste(post, "~ Condition +", pre, "+ StudyFactor"))
+    m   <- lm(fml, data = d_sub)
+    V   <- sandwich::vcovHC(m, type = "HC1")
+    ct  <- lmtest::coeftest(m, vcov. = V)
+    ci  <- lmtest::coefci(m, vcov. = V)
+    terms <- grep("^Condition", rownames(ct), value = TRUE)
+    tibble::tibble(
+      ConspiracyTheme_Main = theme_level,
+      Outcome   = Outcome,
+      Condition = sub("^Condition", "", terms),
+      n         = stats::nobs(m),
+      beta      = ct[terms, 1],
+      ci_lo     = ci[terms, 1],
+      ci_hi     = ci[terms, 2],
+      p         = ct[terms, 4]
+    )
+  })
+}
+
+theme_betas <- purrr::map_dfr(levels(df_theme_reg_in$ConspiracyTheme_Main), fit_theme_betas) %>%
+  mutate(
+    ConspiracyTheme_Main = factor(ConspiracyTheme_Main, levels = levels(df_theme_reg_in$ConspiracyTheme_Main)),
+    Condition = factor(Condition, levels = c("Belief & Values-Tailored", "Belief-Tailored")),
+    stars = dplyr::case_when(p < .001 ~ "***", p < .01 ~ "**", p < .05 ~ "*", TRUE ~ ""),
+    label = if_else(stars == "", "", sprintf("%.1f%s", beta, stars))
+  )
+
+easystats::print_html(theme_betas)
+
+# theme shares and within-theme effects, saved for the manuscript text and 99_check_manuscript_numbers.R
+saveRDS(list(share = count(df_convos, ConspiracyTheme_Main) %>% mutate(pct = 100 * n / sum(n)),
+             betas = theme_betas),
+        here::here("results", "theme_effects.rds"))
+
+pd_theme <- position_dodge(width = 0.5)
+
+fig.themeeffa <- ggplot(theme_betas, aes(x = Condition, y = beta, color = Outcome)) +
+  geom_hline(yintercept = 0, colour = "darkgray", alpha = 0.4, linewidth = 0.8, linetype = "dashed") +
+  geom_errorbar(aes(ymin = ci_lo, ymax = ci_hi), width = 0, position = pd_theme) +
+  geom_point(size = 3, position = pd_theme) +
+  geom_text(aes(y = ci_hi, label = label), position = pd_theme, hjust = -0.15, size = 3.2, show.legend = FALSE) +
+  facet_wrap(~ ConspiracyTheme_Main, nrow = 2) +
+  scale_color_manual(values = c("2020 Denialism" = "#0B1B66", "Claim Certainty" = "#20A49C")) +
+  scale_y_continuous(expand = expansion(mult = c(0.06, 0.16))) +
+  labs(
+    x = "Condition (vs. Adversarial Dialogue)",
+    y = "Treatment Effect (pp, 95% HC1 CI)",
+    color = "Denialism Outcome",
+    title = "b) AI conversation effects by condition"
+  ) +
+  theme_classic() +
+  coord_flip()
+
+
+sort(table(df_convos$ConspiracyTheme_Main))
+prop.table(table(df_both$EmotionalTone))*100
+prop.table(table(df_both$TypeOfThreat))*100
+prop.table(table(df_both$TargetOfThreat))*100
+
+
+report(chisq.test(table(df_convos$ConspiracyTheme_Main, df_convos$ER0_Diff)))
+report(chisq.test(table(df_convos$ConspiracyTheme_Main, df_convos$Sureness_Diff)))
+
+```
+
+```{r merged themes fig, fig.height=16, fig.width=14, warning=FALSE}
+
+fig_themes <- (
+  (fig.themes / fig.themeeffa) +
+  plot_layout(guides = "collect")
+) & theme(legend.position = "bottom")
+fig_themes
+
+ggsave("figures/fig-themes.png", fig_themes, width = 12, height = 10, dpi = 600,create.dir = TRUE)
+
+# vector copy and plotted data for the journal's figure files
+ggsave("figures/fig-themes.pdf", fig_themes, width = 12, height = 10)
+writexl::write_xlsx(list(a_theme_shares = fig.themes$data, b_theme_effects = theme_betas), "results/fig3_data.xlsx")
+
+```
+
+# Sentiment
+
+```{r sentiment analysis}
+
+#first 3 rows show initial responses to conspirsolicitat + expounding, row 3 is repeat of row 1 (dropped from seniment analysis)
+#user response 1 = conspirsolicitat + expounding merged (fed to gpt)
+#gpt response 1 = initial response to that
+#user response 3 = 1305 vs res 4 = 764 (only in chat conditions), not all users had to provide a 3rd response, 
+# Reshape data from wide to long format
+df_long <- df_both %>%
+  pivot_longer(
+    cols = starts_with("userResponse") | starts_with("GPTResponse"),
+    names_to = c("Speaker", "Round"),
+    names_pattern = "(user|GPT)Response_(\\d)",
+    values_to = "ResponseText") %>%
+  mutate(Round = as.numeric(Round),
+         Speaker = factor(Speaker, levels = c("user", "GPT"))) %>%
+  dplyr::filter(Round < 5, 
+                !(is.na(Round)))
+
+df_long$ConvoWords <- str_count(df_long$ResponseText, "\\w+")
+summary(df_long$ConvoWords)
+
+df_long %>%
+  dplyr::summarize(ConvoTime = mean(ConvoTime,na.rm = T),
+                   ConvoWords = mean(ConvoWords,na.rm = T))
+
+df_long %>%
+   group_by(ConditionRaw) %>%
+  dplyr::summarize(ConvoTime = mean(ConvoTime,na.rm = T),
+                   ConvoWords = mean(ConvoWords,na.rm = T))
+
+df_long %>%
+   group_by(Speaker) %>%
+  dplyr::summarize(ConvoTime = mean(ConvoTime,na.rm = T),
+                   ConvoWords = mean(ConvoWords,na.rm = T))
+
+
+df_long %>%
+   group_by(Speaker,Round) %>%
+  dplyr::summarize(ConvoWords = mean(ConvoWords,na.rm = T))
+
+#table(df_long$Round)
+
+
+# Use get_sentences to split text into sentences
+df_long$Sentences <- get_sentences(df_long$ResponseText)
+
+# Perform sentiment analysis on the processed sentences
+sentiment_scores <- sentiment_by(df_long$Sentences)
+
+# Add the sentiment scores
+df_long$SentimentScore <- sentiment_scores$ave_sentiment
+summary(df_long$SentimentScore)
+
+       
+table(df_long$Speaker,useNA = "always")
+
+
+library(lme4); library(lmerTest); library(emmeans)
+
+df_user <- df_long %>%
+  filter(Speaker == "user", !is.na(SentimentScore)) %>%
+  mutate(Round_c = Round - 1,                 # 0 = participant's initial claim
+         AbsSent = abs(SentimentScore))       # distance from neutral
+
+
+# 1. Does sentiment change across rounds, and does that differ by condition?
+m_sent <- lmer(SentimentScore ~ Round_c * ConditionRaw + Study + (1 | ResponseId),
+               data = df_user)
+tab_model(m_sent)
+anova(m_sent)                                 # omnibus Round x Condition test
+
+# 2. "Moving toward neutrality" = shrinking absolute sentiment
+m_abs <- lmer(AbsSent ~ Round_c * ConditionRaw + Study + (1 | ResponseId), data = df_user)
+tab_model(m_abs)
+# Slopes per condition
+sent_slopes <- emtrends(m_sent, ~ ConditionRaw, var = "Round_c", infer = TRUE, pbkrtest.limit = 7380)
+sent_slopes
+
+# first-turn sentiment (the participant's stated claim) and the slopes above, saved for 99_check_manuscript_numbers.R
+df_first <- filter(df_user, Round == 1)
+saveRDS(list(first_turn = c(n = nrow(df_first), pct_negative = 100 * mean(df_first$SentimentScore < 0), mean = mean(df_first$SentimentScore)),
+             slopes = as.data.frame(sent_slopes), omnibus = as.data.frame(anova(m_sent))),
+        here::here("results", "sentiment.rds"))
+
+
+interactions::interact_plot(m_sent, pred = Round_c, modx = ConditionRaw, plot.points = FALSE, interval = TRUE,
+                    x.label = "Round of Conversation", y.label = "Sentiment Score", legend.main = "Condition",
+                    colors = condition_colors[levels(df_user$ConditionRaw)]) +
+  theme_classic()
+
+summary(df_user$SentimentScore)
+
+```
+
+## Supplement Figure: sentiment across rounds
+
+```{r sentiment plot, fig.height=10, fig.width=10, warning=FALSE}
+  #supplement fig
+pd <- position_dodge(width = 0.2)
+
+fig_sentiment <- ggplot(df_long %>% filter(!(is.na(ConditionRaw)) & !(is.na(Speaker))) ,
+                        aes(x = Round, y = SentimentScore, group = interaction(ResponseId, Speaker), color = Speaker)) +
+  # Plot individual sentiment trajectories with transparency
+  geom_hline(yintercept = 0, colour = "darkgray", alpha = 1, size = 0.5, linetype = "dashed") + 
+  geom_line(alpha = 0.03, aes(group = interaction(ResponseId, Speaker)), position = pd) + #background jittered lines
+  stat_summary(aes(group = Speaker), fun = mean, geom = "line", size = 1, position = pd) +   # line connecting dots
+  
+  # Plot mean and 95% CI (t) with error bars, dodged
+  stat_summary(aes(group = Speaker), fun.data = ggplot2::mean_cl_normal,
+               geom = "errorbar", width = 0.1, position = pd) +
+  # Plot mean points, dodged
+  stat_summary(aes(group = Speaker, fill = Speaker), fun = mean, geom = "point", size = 3, shape = 21, position = pd) + #circles
+  
+  #scale_x_continuous(breaks = 1:3) +
+  scale_color_manual(values = c("user" = "#080E5B", "GPT" = "#8CB6A9")) +
+  scale_fill_manual(values = c("user" = "#080E5B", "GPT" = "#8CB6A9")) +
+  labs(title = "Sentiment Scores Across Rounds of Conversation",
+    x = "Round",
+    y = "Sentiment Score",
+    color = "Speaker") +
+  # Apply a clean theme
+  theme_classic() +
+  theme(text = element_text(size = 12),
+        plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+        legend.position = "right") +
+  facet_wrap(~ConditionRaw, scales = "fixed", ncol = 4, labeller = as_labeller(c("Belief-Tailored" = "Belief-Tailored", "Belief & Values-Tailored" = "Belief & Values-Tailored", "Adversarial Dialogue" = "Adversarial Dialogue", Control = "Cats-and-Dogs")))
+fig_sentiment
+
+ggsave("figures/supplement/fig-sentiment.png", fig_sentiment, width = 10, height = 6.5, dpi = 300, create.dir = TRUE)
+
+```

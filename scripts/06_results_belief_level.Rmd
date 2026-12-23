@@ -1,0 +1,765 @@
+---
+title: "06. Effects by Baseline Conviction"
+author: "Shaye"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float: true
+    toc_collapsed: false
+---
+
+Manuscript section "Intervention efficacy persists among the most entrenched believers" and Appendix D: condition x baseline interactions, GAMs, a shift-function CDF, die-hard vs. non-die-hard models and robustness models (Tobit and leaving-the-ceiling logits). Figure 2, lower panels built here; panel a is built in 05.
+
+# Set Up
+
+```{r packages & wd, include=FALSE}
+rm(list=ls())
+
+# Locate the repository root regardless of R's working directory. here::here() walks up from getwd() to the
+# .here marker in the repository root, so if R was started elsewhere (e.g. your home folder) first move into
+# this file's folder (works from RStudio and VS Code; needs the rstudioapi package).
+local({
+  if (!file.exists(".here") && !file.exists("../.here")) {
+    p <- tryCatch(rstudioapi::getSourceEditorContext()$path, error = function(e) "")
+    if (nzchar(p)) setwd(dirname(p))
+  }
+  here::i_am("scripts/06_results_belief_level.Rmd")
+})
+
+knitr::opts_knit$set(root.dir = here::here())  # relative paths (data/, results/, figures/) resolve to the repository root when knitting
+setwd(here::here())
+set.seed(42)  # the quantile-regression SEs (summary(rq, se = "boot")) and the shift-function bootstrap are stochastic
+
+source(here::here("R", "setup.R"))   # packages, data, reference levels, palettes, outcome vectors
+report::report_system()
+
+# Baseline variable mappings for cleanresults
+baseline_map <- setNames(
+  c("ER0Norm_Pre", "Sureness_Pre_1", "ER1_Pre", "ER2_Pre", "ER2020_Pre", "ER2024_Pre", "ER_Pre", "AffPol_Pre"),
+  dvs_post
+)
+
+# cr_plot_interaction() in the paper's condition colors (control = the grey used in Figure 2). The scales are set by
+# condition name, which also puts the condition names in the legend.
+plot_interaction <- function(res, dv, x_var, d) {
+  pal <- replace(condition_colors, "Control", "#8A9BA8")[levels(droplevels(d$Condition))]
+  cr_plot_interaction(res, dv, x_var, "Condition", palette = unname(pal)) +
+    scale_colour_manual(values = pal, name = NULL) +
+    scale_fill_manual(values = pal, name = NULL)
+}
+
+# 2 x 2 supplement figure: rows = Study 1, Study 2; columns = 2020 Denialism, Claim Certainty (tags a-d); saved to `file`
+plot_interaction_grid <- function(res1, d1, res2, d2, x_var, xlab, file, xscale = NULL) {
+  panel <- function(res, dv, d, tag) {
+    nm <- sub(" \\(Main\\)", "", new_labels[[dv]])
+    plot_interaction(res, dv, x_var, d) + xscale + labs(tag = tag, x = xlab(nm), y = paste("Post-intervention", nm))
+  }
+  row <- function(res, d, tags) {
+    (panel(res, "ER0Norm_Post", d, tags[1]) | panel(res, "Sureness_Post_1", d, tags[2])) +
+      plot_layout(guides = "collect") & theme(legend.position = "top")
+  }
+  fig <- row(res1, d1, c("a", "b")) / row(res2, d2, c("c", "d"))
+  ggsave(file, fig, width = 8, height = 7.5, dpi = 600, create.dir = TRUE)
+  fig
+}
+```
+
+```{r regression helper fns, include=FALSE}
+
+#1. main models
+build_formula_legacy <- function(dv, dv_pre, study, interaction = FALSE) {
+  formula_base <- paste(dv, "~", dv_pre, "+ Condition")
+  if (interaction) formula_base <- paste(formula_base, "* ConditionChat")
+  if (study == 1) formula_base <- paste(formula_base, "+ ConditionChat")
+  as.formula(formula_base)
+}
+
+# fits one lm() per dv and returns a named list of model objects (name = raw dv variable name).
+# Robust HC1 SEs are applied at display time, not baked into the model object itself.
+fit_model_list <- function(dvs, dvs_pre, data, study, interaction = FALSE) {
+  models <- purrr::map2(dvs, dvs_pre, ~ lm_centered(build_formula_legacy(.x, .y, study, interaction), data, center = .y))   # baseline centered on each model's sample (R/setup.R)
+  names(models) <- dvs
+  models
+}
+```
+
+```{r main models for tobit comparison, include=FALSE}
+
+models_s1 <- fit_model_list(dvs_post, dvs_precenter, df_consp, study = 1)
+models_s2 <- fit_model_list(dvs_post, dvs_precenter, df_consp_2, study = 2)
+
+```
+
+# 1. Change relative to baseline conviction: GAMs & shift function
+
+### 1.1. Interaction with baseline belief levels
+```{r belief level interaction fn, warning=FALSE}
+
+# Interaction models (condition x baseline score); feed supplement Table D3.
+build_formula_int <- function(dv, dv_pre, study) {
+  formula_base <- paste(dv, "~ Condition *", dv_pre)
+  if (study == 1) formula_base <- paste(formula_base, "+ ConditionChat")
+  as.formula(formula_base)
+}
+
+fit_model_list_int <- function(dvs, dvs_pre, data, study) {
+  models <- purrr::map2(dvs, dvs_pre, ~ lm_centered(build_formula_int(.x, .y, study), data, center = .y))
+  names(models) <- dvs
+  models
+}
+
+models_s1_baseint <- fit_model_list_int(dvs_post, dvs_precenter, df_consp, study = 1)
+models_s2_baseint <- fit_model_list_int(dvs_post, dvs_precenter, df_consp_2, study = 2)
+
+```
+
+```{r belief level interaction results, warning=FALSE}
+
+# cleanresults interaction with baseline: lin = "Condition" adds condition x (centered) baseline for each outcome
+res_int_s1 <- clean_regress(
+  df_consp,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  lin = "Condition",
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+
+res_int_s2 <- clean_regress(
+  df_consp_2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  lin = "Condition",
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_int_s1, style = "stargazer"))
+cr_flextable(cr_table(res_int_s2, style = "stargazer"))
+
+# supplement figure: predicted post-intervention score across baseline levels, by condition (a, b = Study 1; c, d = Study 2)
+plot_interaction_grid(res_int_s1, df_consp, res_int_s2, df_consp_2, ".baseline",
+                      function(nm) paste("Baseline", nm, "(centered)"), "figures/supplement/fig-baseline-interaction.png")
+
+
+# all responses interacted with baseline
+res_alldata <- clean_regress(
+  df_all,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat + Study,
+  baseline = baseline_map,
+  lin = "Condition",
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+cr_flextable(cr_table(res_alldata, style = "stargazer"))
+plot_interaction(res_alldata, "ER0Norm_Post", ".baseline", df_all)
+plot_interaction(res_alldata, "Sureness_Post_1", ".baseline", df_all)
+
+```
+
+### 1.2. GAMs
+
+```{r GAMs - rel is mostly linear, include=FALSE}
+
+  #s1
+  #2020 main
+m.s1.er0_gam <- mgcv::gam(ER0Norm_Post ~ Condition + s(ER0Norm_Pre_center) + s(ER0Norm_Pre_center, by = Condition),  data = df_consp, method = "REML")
+#summary(m.s1.er0_gam)
+#AIC(m.s1.er0_gam) 
+#plot(m.s1.er0_gam)
+
+m.s1.sure_gam <- mgcv::gam(
+  Sureness_Post_1 ~ Condition + s(Sureness_Pre_center) + s(Sureness_Pre_center, by = Condition), data = df_consp, method = "REML")
+#summary(m.s1.sure_gam)
+
+  #s2
+m.s2.er0_gam <- mgcv::gam(ER0Norm_Post ~ Condition + s(ER0Norm_Pre_center) + s(ER0Norm_Pre_center, by = Condition),  data = df_consp_2, method = "REML")
+#summary(m.s2.er0_gam)
+
+m.s2.sure_gam <- mgcv::gam(
+  Sureness_Post_1 ~ Condition + s(Sureness_Pre_center) + s(Sureness_Pre_center, by = Condition), data = df_consp_2, method = "REML")
+#summary(m.s2.sure_gam)
+
+```
+
+#### Figure: Change by baseline conviction (Figure 2 panel b)
+
+```{r final gam graphs, fig.height=8.6, fig.width=8, message=FALSE, warning=FALSE}
+
+df_both2 <- df_both %>% filter(!(is.na(Condition)))
+control_label <- "Adversarial Dialogue"   # Study 2 cats-and-dogs arm is pooled into the adversarial dialogue (Condition)
+
+# line types so conditions stay distinguishable in black-and-white print
+condition_lines <- c("Belief-Tailored" = "solid",
+                     "Belief & Values-Tailored" = "longdash",
+                     "Adversarial Dialogue" = "dotdash",
+                     "Control" = "dotted")
+
+fig.gama <- ggplot(df_both2, aes(x = ER0Norm_Pre, y = ER0_Diff, color = Condition, fill = Condition, linetype = Condition)) +
+  #geom_jitter(width = 0.3, height = 0.3, alpha = 0.1, size = 1) +
+  geom_smooth(method = "gam", alpha = .15, linewidth = 0.9) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  #geom_vline(xintercept = 100, linetype = "dotted", color = "gray50") +
+  labs(x = "2020 Denialism - Pre", y = "2020 Denialism Change",
+       subtitle = "2020 Denialism") +
+  theme_classic() +
+  scale_color_manual(values = condition_colors) +
+  scale_fill_manual(values = condition_colors) +
+  scale_linetype_manual(values = condition_lines) +
+  theme(legend.position = "none") #+
+  #ylim(c(-50,50))
+
+fig.gamb <- ggplot(df_both2, aes(x = Sureness_Pre_1, y = Sureness_Diff, color = Condition, fill = Condition, linetype = Condition)) +
+  #geom_jitter(width = 0.3, height = 0.3, alpha = 0.1, size = 1) +
+  geom_smooth(method = "gam", alpha = .15, linewidth = 0.9) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  #geom_vline(xintercept = 100, linetype = "dotted", color = "gray50") +
+  labs(x = "Claim Certainty - Pre", y = "Claim Certainty Change",
+       subtitle = "Claim Certainty") +
+  theme_classic() +
+  scale_color_manual(values = condition_colors) +
+  scale_fill_manual(values = condition_colors) +
+  scale_linetype_manual(values = condition_lines) +
+  theme(legend.position = "none") #+
+  #ylim(c(-50,50))
+
+
+#(fig.gama | fig.gamb) 
+
+
+# main-text Figure 2: adjusted change by condition (panel a, built in scripts/figure_2a_all_conditions.R) over the baseline-conviction GAMs (panel b)
+fig_2a <- readRDS(here::here("results", "fig_2a.rds"))
+cond_cols   <- c(condition_colors[c("Belief-Tailored", "Belief & Values-Tailored", "Adversarial Dialogue")], Control = "#8A9BA8")
+cond_labels <- c(Control = "Cats-and-Dogs")
+
+# The left margin on the first GAM panel lines its y-axis up with the y-axis of panel a (and the right margin on panel a, below, lines up the right edges)
+fig_gams <- (fig.gama + theme(plot.margin = ggplot2::margin(5.5, 5.5, 5.5, 92)) | fig.gamb) +
+  plot_layout(guides = "collect") &
+  scale_color_manual(values = cond_cols, labels = cond_labels) &
+  scale_fill_manual(values = cond_cols, labels = cond_labels) &
+  scale_linetype_manual(values = condition_lines, labels = cond_labels) &
+  theme(legend.position = "bottom", legend.title = element_blank(), legend.key.width = unit(1.4, "cm"),
+        legend.text = element_text(size = 9)) &
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2), linetype = guide_legend(nrow = 2))
+
+# wrap_elements() makes the two GAM panels one unit, so they share a single "b" tag
+fig2 <- (fig_2a + theme(plot.margin = ggplot2::margin(5.5, 11, 5.5, 5.5))) /
+  patchwork::wrap_elements(full = fig_gams) +
+  plot_layout(heights = c(0.8, 1)) +
+  plot_annotation(tag_levels = c("a","b"), tag_suffix = ")") &
+  theme(plot.tag = element_text(size = 12, face = "bold"))
+fig2
+
+ggsave("figures/fig-main-results.png", fig2, width = 8, height = 8.6, dpi = 600, create.dir = TRUE)
+
+# vector copy and plotted data for the journal's figure files (BSP asks for EPS or Excel plus the data behind each chart)
+ggsave("figures/fig-main-results.pdf", fig2, width = 8, height = 8.6)
+writexl::write_xlsx(list(a_adjusted_change = fig_2a$data,
+                         b_gam_points = df_both2 %>% select(Study, Condition, ER0Norm_Pre, ER0_Diff, Sureness_Pre_1, Sureness_Diff)),
+                    "results/fig2_data.xlsx")
+
+```
+
+#### Supplement figure: Figure 2 by randomized arm
+
+```{r fig2 by randomized arm, fig.height=8.6, fig.width=8, message=FALSE, warning=FALSE}
+# Same two panels with Study 2's cats-and-dogs arm shown separately (ConditionRaw). Panel a comes from the same script as Figure 2.
+# Run in a fresh R process: packages loaded here mask ggplot2::margin().
+system2(file.path(R.home("bin"), "Rscript"), c("--vanilla", shQuote(here::here("scripts", "figure_2a_all_conditions.R"))),
+        env = "FIG2A_CONDITION=ConditionRaw")
+raw_a <- readRDS(here::here("figures", "_intermediate", "prototypes", "fig2a-all-conditions", "fig2a-all-conditions-raw.rds"))
+
+raw_cols   <- c(condition_colors[c("Belief-Tailored", "Belief & Values-Tailored", "Adversarial Dialogue")], Control = "#8A9BA8")
+raw_lines  <- c("Belief-Tailored" = "solid", "Belief & Values-Tailored" = "longdash", "Adversarial Dialogue" = "dotdash", "Control" = "dotted")
+raw_labels <- c("Belief-Tailored" = "Belief-Tailored", "Belief & Values-Tailored" = "Belief & Values-Tailored",
+                "Adversarial Dialogue" = "Adversarial Dialogue", "Control" = "Cats-and-Dogs")
+
+raw_gam <- function(x, y, name) {
+  ggplot(df_both %>% filter(!is.na(ConditionRaw)),
+         aes(x = .data[[x]], y = .data[[y]], color = ConditionRaw, fill = ConditionRaw, linetype = ConditionRaw)) +
+    geom_smooth(method = "gam", alpha = .15, linewidth = 0.9) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+    labs(x = paste(name, "- Pre"), y = paste(name, "Change"), subtitle = name) +
+    theme_classic()
+}
+raw_b <- (raw_gam("ER0Norm_Pre", "ER0_Diff", "2020 Denialism") + theme(plot.margin = ggplot2::margin(5.5, 5.5, 5.5, 92)) |
+            raw_gam("Sureness_Pre_1", "Sureness_Diff", "Claim Certainty")) +
+  plot_layout(guides = "collect") &
+  scale_color_manual(values = raw_cols, labels = raw_labels) &
+  scale_fill_manual(values = raw_cols, labels = raw_labels) &
+  scale_linetype_manual(values = raw_lines, labels = raw_labels) &
+  theme(legend.position = "bottom", legend.title = element_blank(), legend.key.width = unit(1.4, "cm"),
+        legend.text = element_text(size = 9)) &
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2), linetype = guide_legend(nrow = 2))
+
+fig2_raw <- (raw_a + theme(plot.margin = ggplot2::margin(5.5, 11, 5.5, 5.5))) /
+  patchwork::wrap_elements(full = raw_b) +
+  plot_layout(heights = c(0.8, 1)) +
+  plot_annotation(tag_levels = c("a","b"), tag_suffix = ")") &
+  theme(plot.tag = element_text(size = 12, face = "bold"))
+ggsave("figures/supplement/fig-main-results-raw.png", fig2_raw, width = 8, height = 8.6, dpi = 300)
+```
+
+```{r cdf showing diff effects}
+
+#shift function: quantile-of-change difference vs. the adversarial dialogue (both studies; incl. Study 2 cats-and-dogs arm), per outcome (replaces the raw CDF - shift function comparing quantiles of the condition's distribution directly against control, so a departure from 0 reflects a real difference rel to control)
+df_cdf_long <- df_both %>%
+  filter(!is.na(Condition)) %>%
+  pivot_longer(cols = c(ER0_Diff, Sureness_Diff), names_to = "Outcome", values_to = "Value") %>%
+  mutate(Outcome = dplyr::recode(Outcome,
+                                  ER0_Diff = "2020 Denialism",
+                                  Sureness_Diff = "Claim Certainty"),
+         Condition = as.character(Condition)) %>%
+  filter(!is.na(Value))
+
+shift_qs <- seq(.1, .9, .1)
+shift_R <- 2000
+
+shift_function <- function(ctrl, trt, qs, R) {
+  q_ctrl <- quantile(ctrl, probs = qs, type = 6)
+  q_trt  <- quantile(trt, probs = qs, type = 6)
+  diff <- q_trt - q_ctrl
+  boot <- replicate(R, {
+    cb <- sample(ctrl, length(ctrl), replace = TRUE)
+    tb <- sample(trt, length(trt), replace = TRUE)
+    quantile(tb, probs = qs, type = 6) - quantile(cb, probs = qs, type = 6)
+  })
+  tibble(q = qs, diff = diff,
+         ci_lo = apply(boot, 1, quantile, 0.025),
+         ci_hi = apply(boot, 1, quantile, 0.975))
+}
+
+shift_results <- df_cdf_long %>%
+  group_by(Outcome) %>%
+  group_modify(~ {
+    ctrl_vals <- .x$Value[.x$Condition == control_label]
+    active_lvls <- setdiff(unique(.x$Condition), control_label)
+    purrr::map_dfr(active_lvls, function(lvl) {
+      shift_function(ctrl_vals, .x$Value[.x$Condition == lvl], shift_qs, shift_R) %>%
+        mutate(Condition = lvl)
+    })
+  }) %>%
+  ungroup()
+
+fig.cdf <- ggplot(shift_results, aes(x = q, y = diff, color = Condition, fill = Condition)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  geom_ribbon(aes(ymin = ci_lo, ymax = ci_hi), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2) +
+  facet_wrap(~Outcome) +
+  scale_x_continuous(breaks = shift_qs, labels = scales::percent) +
+  scale_color_manual(values = condition_colors, name = "Condition") +
+  scale_fill_manual(values = condition_colors, name = "Condition") +
+  labs(
+    x = "Quantile of the change-score distribution",
+    y = "Condition - Adversarial Dialogue difference"
+  ) +
+  theme_classic() +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+ggsave("figures/supplement/fig-change-shift.png", fig.cdf, width = 8, height = 4.5, dpi = 600, create.dir = TRUE)
+
+```
+
+### 1.3. Die-hards vs. non-die-hards
+
+```{r die hard vs non die hard effects}
+# die-hard models ----
+res_dh_s1 <- clean_regress(
+  df_consp %>% dplyr::filter(CCDieHard == 1),
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+
+res_dh_s2 <- clean_regress(
+  df_consp_2 %>% dplyr::filter(CCDieHard == 1),
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_dh_s1, style = "stargazer"))
+cr_flextable(cr_table(res_dh_s2, style = "stargazer"))
+
+
+# non-die-hard models ----
+res_ndh_s1 <- clean_regress(
+  df_consp %>% dplyr::filter(CCDieHard != 1),
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+
+res_ndh_s2 <- clean_regress(
+  df_consp_2 %>% dplyr::filter(CCDieHard != 1),
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  dv_labels = new_labels
+)
+
+cr_flextable(cr_table(res_ndh_s1, style = "stargazer"))
+cr_flextable(cr_table(res_ndh_s2, style = "stargazer"))
+
+
+# die-hard vs. non-die-hard models interaction (condition x die-hard status; same specification as Table D4)
+df_consp   <- df_consp   %>% dplyr::mutate(DieHard = factor(CCDieHard, c(0, 1), c("Non-die-hard", "Die-hard")))
+df_consp_2 <- df_consp_2 %>% dplyr::mutate(DieHard = factor(CCDieHard, c(0, 1), c("Non-die-hard", "Die-hard")))
+df_both <- df_both %>% dplyr::mutate(DieHard = factor(CCDieHard, c(0, 1), c("Non-die-hard", "Die-hard")))
+
+# contrast_adjust = "none": the brackets in the die-hard figures are the condition-vs-reference tests within each group, unadjusted
+# like the subgroup models (tbl-diehard) and the main text. Without it cleanresults applies Holm across ALL pairs of conditions in a
+# group (including the tailored-vs-tailored pair that has no bracket), which turned p = .018 / .040 into "ns".
+res_dhint_s1 <- clean_regress(
+  df_consp,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition * DieHard + ConditionChat,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  contrast_adjust = "none",
+  dv_labels = new_labels)
+
+res_dhint_s2 <- clean_regress(
+  df_consp_2,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition * DieHard,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  contrast_adjust = "none",
+  dv_labels = new_labels)
+
+cr_flextable(cr_table(res_dhint_s1, style = "stargazer"))
+cr_flextable(cr_table(res_dhint_s2, style = "stargazer"))
+
+
+res_dhint_both <- clean_regress(
+  df_both,
+  dvs = dvs_post,
+  type = "linear",
+  predictors = ~ Condition * DieHard + ConditionChat + Study,
+  baseline = baseline_map,
+  vcov_type = "HC1",
+  contrast_adjust = "none",
+  dv_labels = new_labels)
+
+```
+
+```{r dh vs non-dh plots, fig.height=6, fig.width=6, message=FALSE, warning=FALSE}
+
+# supplement figure: adjusted means by condition and die-hard status (a, b = Study 1; c, d = Study 2)
+plot_interaction_grid(res_dhint_s1, df_consp, res_dhint_s2, df_consp_2, "DieHard",
+                      function(nm) "Baseline status", "figures/supplement/fig-diehard-interaction.png",
+                      xscale = scale_x_continuous(breaks = 1:2, labels = c("Non-die-hard", "Die-hard"), expand = expansion(add = 0.5)))
+
+
+# supplement figure: both studies combined (pooled adjusted means; a = 2020 Denialism, b = Claim Certainty)
+pooled_panel <- function(dv, tag) {
+  nm <- sub(" \\(Main\\)", "", new_labels[[dv]])
+  plot_interaction(res_dhint_both, dv, "DieHard", df_both) +
+    scale_x_continuous(breaks = 1:2, labels = c("Non-die-hard", "Die-hard"), expand = expansion(add = 0.5)) +
+    labs(tag = tag, x = "Baseline status", y = paste("Post-intervention", nm))
+}
+fig_dh_pooled <- (pooled_panel("ER0Norm_Post", "a") | pooled_panel("Sureness_Post_1", "b")) +
+  plot_layout(guides = "collect") & theme(legend.position = "top")
+ggsave("figures/supplement/fig-diehard-interaction-pooled.png", fig_dh_pooled, width = 8, height = 3.9, dpi = 600, create.dir = TRUE)
+fig_dh_pooled
+
+```
+
+```{r dh vs non-dh perc change}
+
+# ---- Die-hard models (% change) ----
+res_perc_dh_s1 <- clean_regress(
+  df_consp %>% dplyr::filter(CCDieHard == 1),
+  dvs = dvs_perc,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  vcov_type = "HC1",
+  dv_labels = new_labelsperc
+)
+
+res_perc_dh_s2 <- clean_regress(
+  df_consp_2 %>% dplyr::filter(CCDieHard == 1),
+  dvs = dvs_perc,
+  type = "linear",
+  predictors = ~ Condition,
+  vcov_type = "HC1",
+  dv_labels = new_labelsperc
+)
+
+cr_flextable(cr_table(res_perc_dh_s1, style = "stargazer"))
+cr_flextable(cr_table(res_perc_dh_s2, style = "stargazer"))
+
+
+# ---- Non-die-hard models (% change) ----
+res_perc_ndh_s1 <- clean_regress(
+  df_consp %>% dplyr::filter(CCDieHard != 1),
+  dvs = dvs_perc,
+  type = "linear",
+  predictors = ~ Condition + ConditionChat,
+  vcov_type = "HC1",
+  dv_labels = new_labelsperc
+)
+
+res_perc_ndh_s2 <- clean_regress(
+  df_consp_2 %>% dplyr::filter(CCDieHard != 1),
+  dvs = dvs_perc,
+  type = "linear",
+  predictors = ~ Condition,
+  vcov_type = "HC1",
+  dv_labels = new_labelsperc
+)
+
+cr_flextable(cr_table(res_perc_ndh_s1, style = "stargazer"))
+cr_flextable(cr_table(res_perc_ndh_s2, style = "stargazer"))
+
+```
+
+```{r save models for supplement, include=FALSE}
+# Models behind the manuscript's supplemental tables. modelsummary applies the HC1 SEs at display time.
+dir.create("results", showWarnings = FALSE)
+
+# per-outcome lm fits with the same specification as fit_model_list(). lm_centered() keeps only the columns each
+# model uses, so the saved models stay small.
+fit_lm_list <- function(dvs, pres, data, study) {
+  fits <- purrr::map2(dvs, pres, ~ lm_centered(as.formula(paste(.x, "~", .y, "+ Condition", if (study == 1) "+ ConditionChat")), data, center = .y))
+  names(fits) <- dvs
+  fits
+}
+# treatment x die-hard interaction models (the interaction tests reported in Table D4)
+fit_dh_int_list <- function(dvs, pres, data, study) {
+  adj <- switch(as.character(study), "1" = "+ ConditionChat", "2" = "", both = "+ ConditionChat + Study")   # "both" = pooled sample
+  fits <- purrr::map2(dvs, pres, ~ lm_centered(as.formula(paste(.x, "~", .y, "+ Condition * CCDieHard", adj)), data, center = .y,
+                                                by = if (study == "both") "Study"))   # pooled: centered within study
+  names(fits) <- dvs
+  fits
+}
+# Parametric rows (intercept, condition main effects) use HC1 robust SEs, matching the OLS results. For a Gaussian mgcv
+# gam, bread = m$Vp / m$sig2 = (X'X + S)^-1 and meat = X' diag(e^2) X; HC1 rescales by n / (n - edf). With no smooth terms this
+# equals lm() + sandwich::vcovHC(type = "HC1"). The smooth-term F tests stay mgcv's own model-based tests: a sandwich covariance
+# ignores the shrinkage bias of penalised smooths and gave spuriously significant interactions in checks.
+gam_summary <- function(m) {
+  s <- summary(m)
+  X <- predict(m, type = "lpmatrix"); n <- nrow(X); rdf <- n - sum(m$edf)
+  bread <- m$Vp / m$sig2
+  V <- (n / rdf) * bread %*% crossprod(X * residuals(m)) %*% bread
+  dimnames(V) <- list(colnames(X), colnames(X))
+  p <- as.data.frame(s$p.table)
+  p[["Std. Error"]] <- sqrt(diag(V))[rownames(p)]
+  p[["t value"]]    <- p$Estimate / p[["Std. Error"]]
+  p[["Pr(>|t|)"]]   <- 2 * pt(abs(p[["t value"]]), rdf, lower.tail = FALSE)
+  list(p = tibble::rownames_to_column(p, "term"),
+       s = tibble::rownames_to_column(as.data.frame(s$s.table), "term"),
+       n = s$n, r2 = s$r.sq)
+}
+d1 <- ungroup(df_consp); d2 <- ungroup(df_consp_2)
+
+out_belief_level <- list(
+  baseint_s1 = models_s1_baseint, baseint_s2 = models_s2_baseint,                          # Table D3
+  gam = list(s1_er0 = gam_summary(m.s1.er0_gam), s1_sure = gam_summary(m.s1.sure_gam),     # Tables D1, D2
+             s2_er0 = gam_summary(m.s2.er0_gam), s2_sure = gam_summary(m.s2.sure_gam)),
+  diehard_s1    = fit_lm_list(dvs_post, dvs_precenter, dplyr::filter(d1, CCDieHard == 1), study = 1),   # Table D4
+  diehard_s2    = fit_lm_list(dvs_post, dvs_precenter, dplyr::filter(d2, CCDieHard == 1), study = 2),
+  nondiehard_s1 = fit_lm_list(dvs_post, dvs_precenter, dplyr::filter(d1, CCDieHard != 1), study = 1),
+  nondiehard_s2 = fit_lm_list(dvs_post, dvs_precenter, dplyr::filter(d2, CCDieHard != 1), study = 2),
+  dh_int_s1 = fit_dh_int_list(dvs_post, dvs_precenter, d1, study = 1),
+  dh_int_s2 = fit_dh_int_list(dvs_post, dvs_precenter, d2, study = 2),
+  dh_int_both = fit_dh_int_list(dvs_post, dvs_precenter, dplyr::ungroup(df_both), study = "both"),   # pooled, Study fixed effect
+  n_diehard = list(s1 = table(d1$CCDieHard), s2 = table(d2$CCDieHard)),
+  labels = list(dv = new_labels, dvs_post = dvs_post, dvs_precenter = dvs_precenter)
+)
+saveRDS(out_belief_level, "results/models_belief_level.rds")
+```
+
+#### Sensitivity of the pooled die-hard interaction
+
+Exploratory (bounds chosen after seeing the data). `mde80` is the smallest interaction detectable with 80% power at two-sided alpha = .05, given its HC1 SE; `p_equiv_*` are equivalence tests (TOST) that the interaction lies within +/- 3 or 4 points. Observed power is deliberately not computed: it only restates the p-value.
+
+```{r die-hard interaction sensitivity}
+dh_sensitivity <- function(m) {
+  ct <- lmtest::coeftest(m, vcov. = sandwich::vcovHC(m, type = "HC1"))
+  term <- grep("Tailored.*:CCDieHard|CCDieHard.*:.*Tailored", rownames(ct), value = TRUE)
+  b <- ct[term, 1]; se <- ct[term, 2]; df <- m$df.residual
+  tost <- function(bound) pmax(pt((b + bound) / se, df, lower.tail = FALSE), pt((b - bound) / se, df))
+  data.frame(term = term, b = b, se = se, lo = b - qt(.975, df) * se, hi = b + qt(.975, df) * se, p = ct[term, 4],
+             mde80 = (qt(.975, df) + qt(.80, df)) * se, p_equiv_3 = tost(3), p_equiv_4 = tost(4), row.names = NULL)
+}
+dplyr::bind_rows(lapply(out_belief_level$dh_int_both[c("ER0Norm_Post", "Sureness_Post_1")], dh_sensitivity), .id = "outcome")
+```
+
+#### Effect sizes among die-hards
+
+d for the die-hard contrasts in the manuscript (pre-post-control, as in 05). Die-hards' baseline Claim Certainty is constant (100), so the standardizer is the pooled baseline SD of the full analytic sample in the two conditions compared.
+
+```{r die-hard effect sizes}
+dh_d <- function(data, pre, post) {
+  d <- data %>% ungroup() %>% mutate(Condition = as.character(Condition), pre = .data[[pre]], change = .data[[post]] - pre) %>%
+    filter(!is.na(change))
+  purrr::map_dfr(setdiff(unique(d$Condition), "Adversarial Dialogue"), function(trt) {
+    two <- filter(d, Condition %in% c("Adversarial Dialogue", trt))
+    arms <- two %>% group_by(Condition) %>% summarise(n = n(), sd = sd(pre))
+    sd_full <- sqrt(sum((arms$n - 1) * arms$sd^2) / (sum(arms$n) - 2))
+    dh <- filter(two, CCDieHard == 1)
+    diff <- mean(dh$change[dh$Condition == trt]) - mean(dh$change[dh$Condition != trt])
+    tibble(comparison = trt, outcome = post, d = (1 - 3 / (4 * (nrow(dh) - 2) - 1)) * diff / sd_full, n = nrow(dh))
+  })
+}
+bind_rows(
+  `Study 1` = bind_rows(dh_d(df_consp, "ER0Norm_Pre", "ER0Norm_Post"), dh_d(df_consp, "Sureness_Pre_1", "Sureness_Post_1")),
+  `Study 2` = bind_rows(dh_d(df_consp_2, "ER0Norm_Pre", "ER0Norm_Post"), dh_d(df_consp_2, "Sureness_Pre_1", "Sureness_Post_1")),
+  .id = "study")
+```
+
+### 1.4. Ceiling-censoring
+
+#### Tobit models
+
+```{r tobit vs ols, warning=FALSE}
+
+# left/right = 0/100: both headline DVs (2020 Denialism, Claim Certainty) are 0-100 scales with mass at the ceiling among die-hards
+
+tobit_dvs     <- c("ER0Norm_Post", "Sureness_Post_1")
+tobit_dvs_pre <- c("ER0Norm_Pre_center", "Sureness_Pre_center")
+
+
+make_surv <- function(y, left = 0, right = 100) {
+  y <- as.numeric(y)
+  low  <- dplyr::case_when(y <= left ~ NA_real_, y >= right ~ right, TRUE ~ y)
+  high <- dplyr::case_when(y <= left ~ left,     y >= right ~ NA_real_, TRUE ~ y)
+  survival::Surv(low, high, type = "interval2")
+}
+
+build_formula_tobit <- function(dv, dv_pre, study) {
+  formula_base <- paste0("make_surv(", dv, ", left = 0, right = 100) ~ ", dv_pre, " + Condition")
+  if (study == 1) formula_base <- paste(formula_base, "+ ConditionChat")
+  as.formula(formula_base)
+}
+
+#summary(AER::tobit(ER0Norm_Post ~ ER0Norm_Pre_center + Condition, left = 0, right = 100, data = df_consp))
+```
+
+#### Check whether die-hards left the ceiling
+
+```{r leaving the ceiling, warning=FALSE}
+
+# Restricted to participants who started at the max (CCDieHard/Den2020DieHard == 1, defined earlier as Sureness_Pre_1 == 100 / ER0Norm_Pre == 100)
+
+df_consp_escape   <- df_consp   %>% mutate(CC_Escaped  = if_else(CCDieHard == 1, 1 - CCDieHardNoChange, NA_real_),
+                                            Den_Escaped = if_else(Den2020DieHard == 1, 1 - Den2020DieHardNoChange, NA_real_))
+df_consp_2_escape <- df_consp_2 %>% mutate(CC_Escaped  = if_else(CCDieHard == 1, 1 - CCDieHardNoChange, NA_real_),
+                                            Den_Escaped = if_else(Den2020DieHard == 1, 1 - Den2020DieHardNoChange, NA_real_))
+
+m.escape.cc.s1  <- glm(CC_Escaped  ~ Condition, family = binomial(link = "logit"),
+                        data = df_consp_escape   %>% filter(CCDieHard == 1))
+m.escape.cc.s2  <- glm(CC_Escaped  ~ Condition, family = binomial(link = "logit"),
+                        data = df_consp_2_escape %>% filter(CCDieHard == 1))
+m.escape.den.s1 <- glm(Den_Escaped ~ Condition, family = binomial(link = "logit"),
+                        data = df_consp_escape   %>% filter(Den2020DieHard == 1))
+m.escape.den.s2 <- glm(Den_Escaped ~ Condition, family = binomial(link = "logit"),
+                        data = df_consp_2_escape %>% filter(Den2020DieHard == 1))
+
+# raw rates of leaving the ceiling by condition, for interpretability alongside the model output
+df_consp_escape   %>% filter(CCDieHard == 1)      %>% group_by(Condition) %>% summarise(n = n(), pct_escaped = mean(CC_Escaped,  na.rm = TRUE) * 100)
+df_consp_2_escape %>% filter(CCDieHard == 1)      %>% group_by(Condition) %>% summarise(n = n(), pct_escaped = mean(CC_Escaped,  na.rm = TRUE) * 100)
+df_consp_escape   %>% filter(Den2020DieHard == 1) %>% group_by(Condition) %>% summarise(n = n(), pct_escaped = mean(Den_Escaped, na.rm = TRUE) * 100)
+df_consp_2_escape %>% filter(Den2020DieHard == 1) %>% group_by(Condition) %>% summarise(n = n(), pct_escaped = mean(Den_Escaped, na.rm = TRUE) * 100)
+
+res_escape_cc_s1 <- clean_regress(df_consp_escape %>% filter(CCDieHard == 1), 
+                                  dvs = "CC_Escaped", 
+                                  type = "logistic", 
+                                  predictors = ~ Condition, 
+                                  dv_labels = c(CC_Escaped = "Study 1 CC Escaped"), vcov_type = "HC1")
+res_escape_cc_s2 <- clean_regress(df_consp_2_escape %>% filter(CCDieHard == 1), 
+                                  dvs = "CC_Escaped", 
+                                  type = "logistic", 
+                                  predictors = ~ Condition, 
+                                  dv_labels = c(CC_Escaped = "Study 2 CC Escaped"), vcov_type = "HC1")
+cr_table(res_escape_cc_s1, style = "stargazer")
+cr_table(res_escape_cc_s2, style = "stargazer")
+
+res_escape_den_s1 <- clean_regress(df_consp_escape %>% filter(Den2020DieHard == 1), 
+                                   dvs = "Den_Escaped", 
+                                   type = "logistic", 
+                                   predictors = ~ Condition, 
+                                   dv_labels = c(Den_Escaped = "Study 1 Denialism Escaped"), vcov_type = "HC1")
+res_escape_den_s2 <- clean_regress(df_consp_2_escape %>% filter(Den2020DieHard == 1), 
+                                   dvs = "Den_Escaped", 
+                                   type = "logistic", 
+                                   predictors = ~ Condition, 
+                                   dv_labels = c(Den_Escaped = "Study 2 Denialism Escaped"), vcov_type = "HC1")
+cr_table(res_escape_den_s1, style = "stargazer")
+cr_table(res_escape_den_s2, style = "stargazer")
+
+```
+
+```{r save ceiling models for supplement, include=FALSE}
+dir.create("results", showWarnings = FALSE)
+
+# OLS (HC1) and Tobit (0/100-censored) side by side for every non-intercept term
+tobit_rows <- function(dv, dv_pre, dat, study, ols_models) {
+  f     <- build_formula_tobit(dv, dv_pre, study)
+  naive <- summary(survival::survreg(f, data = dat, dist = "gaussian"))$table
+  rob   <- summary(survival::survreg(f, data = dat, dist = "gaussian", robust = TRUE))$table
+  ols   <- modelsummary::get_estimates(ols_models[[dv]], vcov = "HC1")
+  y     <- as.numeric(dat[[dv]])
+  n_ols <- nobs(ols_models[[dv]])   # computed outside tibble(): inside it, `dv` would be the new column
+  keep  <- setdiff(rownames(naive), c("(Intercept)", "Log(scale)"))
+  keep  <- keep[!is.na(naive[keep, "Value"])]   # factor levels absent from this study's data (aliased, NA coefficient)
+  tibble::tibble(
+    study = study, dv = dv, term = keep,
+    ols_b = ols$estimate[match(keep, ols$term)], ols_se = ols$std.error[match(keep, ols$term)], ols_p = ols$p.value[match(keep, ols$term)],
+    tobit_b = naive[keep, "Value"],
+    tobit_se_model = naive[keep, "Std. Error"], tobit_p_model = naive[keep, "p"],
+    tobit_se_robust = rob[keep, "Std. Err"],    tobit_p_robust = rob[keep, "p"],
+    n = n_ols, n_at_0 = sum(y <= 0, na.rm = TRUE), n_at_100 = sum(y >= 100, na.rm = TRUE)
+  )
+}
+tobit_res <- dplyr::bind_rows(
+  purrr::map2_dfr(tobit_dvs, tobit_dvs_pre, ~ tobit_rows(.x, .y, df_consp,   1, models_s1)),
+  purrr::map2_dfr(tobit_dvs, tobit_dvs_pre, ~ tobit_rows(.x, .y, df_consp_2, 2, models_s2))
+)
+
+# leaving the ceiling (P(post < 100 | baseline = 100)): raw rates by condition, the logit coefficients, and the omnibus likelihood-ratio test of condition
+escape_res <- function(model, dat, diehard_flag, escaped) {
+  d <- dat %>% dplyr::ungroup() %>% dplyr::filter(.data[[diehard_flag]] == 1)
+  list(coef  = broom::tidy(model) %>% dplyr::select(term, estimate, std.error, p.value),
+       rates = d %>% dplyr::filter(!is.na(Condition)) %>% dplyr::group_by(Condition) %>%
+         dplyr::summarise(n = sum(!is.na(.data[[escaped]])), pct_escaped = mean(.data[[escaped]], na.rm = TRUE) * 100, .groups = "drop") %>% dplyr::filter(n > 0) %>% dplyr::mutate(Condition = as.character(Condition)),
+       lrt_p = drop1(model, test = "LRT")[["Pr(>Chi)"]][2], n = nobs(model))
+}
+# small, environment-free copies of the leaving-the-ceiling logits (the supplement renders them as a regression table)
+strip_glm <- function(m) { m$data <- NULL; attr(m$terms, ".Environment") <- globalenv(); environment(m$formula) <- globalenv(); m }
+out_ceiling <- list(
+  tobit  = tobit_res,
+  escape_models = lapply(list(cc_s1 = m.escape.cc.s1, den_s1 = m.escape.den.s1, cc_s2 = m.escape.cc.s2, den_s2 = m.escape.den.s2), strip_glm),
+  escape = list(cc_s1  = escape_res(m.escape.cc.s1,  df_consp_escape,   "CCDieHard",      "CC_Escaped"),
+                cc_s2  = escape_res(m.escape.cc.s2,  df_consp_2_escape, "CCDieHard",      "CC_Escaped"),
+                den_s1 = escape_res(m.escape.den.s1, df_consp_escape,   "Den2020DieHard", "Den_Escaped"),
+                den_s2 = escape_res(m.escape.den.s2, df_consp_2_escape, "Den2020DieHard", "Den_Escaped")),
+  labels = list(dv = new_labels)
+)
+saveRDS(out_ceiling, "results/models_ceiling.rds")
+```
