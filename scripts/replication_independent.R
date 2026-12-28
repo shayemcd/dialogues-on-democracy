@@ -7,7 +7,7 @@
 #
 # Run from the repository root:  Rscript scripts/replication_independent.R
 # Writes results/replication_comparison.csv. Inputs: data/raw/original_dfs_shareable.RData, data/threat_all_statement_nlp.xlsx,
-# data/df_strategy_coded_checkpoint.rds, data/df_nuance_clearclaim_checkpoint.rds.
+# data/llm_coding/df_strategy_coded_checkpoint.rds, data/llm_coding/df_nuance_clearclaim_checkpoint.rds.
 #
 # Rule tags:  A = Method / preregistered criterion;  B = the author's additional decision (deviations table / README / code comments).
 
@@ -309,8 +309,8 @@ add("Manuscript: Method", "tailored-vs-adversarial/control Lee bounds that exclu
 strategies <- c("Rapport", "Critical_Thinking", "Alternative_Explanations", "Credible_Sources", "Harm", "Stories_Examples", "Encourage_Empathy", "Socratic_Questioning",
                 "Conflicting_Evidence", "Expert_Consensus", "Common_Ground", "Psychological_Needs", "Inconsistencies_Fallacies", "Analogies_Metaphors", "Maintaining_Patience", "Offer_Resources")
 items <- c(strategies, "ArgumentQuality", "Nuance", "Specificity", "Tone", "EvidenceCount")
-nu <- readRDS("data/df_nuance_clearclaim_checkpoint.rds"); nu <- data.frame(ResponseId = nu$ResponseId, round = as.numeric(nu$round), Nuance_cc = as.numeric(nu$Nuance))
-turns <- readRDS("data/df_strategy_coded_checkpoint.rds"); turns <- turns[!(turns$parse_error %in% TRUE), ]
+nu <- readRDS("data/llm_coding/df_nuance_clearclaim_checkpoint.rds"); nu <- data.frame(ResponseId = nu$ResponseId, round = as.numeric(nu$round), Nuance_cc = as.numeric(nu$Nuance))
+turns <- readRDS("data/llm_coding/df_strategy_coded_checkpoint.rds"); turns <- turns[!(turns$parse_error %in% TRUE), ]
 turns <- turns[!duplicated(paste(turns$ResponseId, turns$round)), ]; turns$round <- as.numeric(turns$round)
 for (v in items) turns[[v]] <- as.numeric(turns[[v]])
 turns$Nuance <- nu$Nuance_cc[match(paste(turns$ResponseId, turns$round), paste(nu$ResponseId, nu$round))]

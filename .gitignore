@@ -73,6 +73,8 @@ scripts/results/
 scripts/99_check_manuscript_numbers.R
 results/manuscript_number_check.csv
 results/manuscript_number_coverage.csv
+results/replication_comparison.csv
+results/standardized_effect_sizes.csv
 
 # Scripts and outputs not included in the final manuscript
 scripts/05_results_effects_cleanresults.*
@@ -112,6 +114,10 @@ scripts/nlp-functions/exampleusage.R
 
 # One-off redaction script: lists response IDs next to the details that were removed
 scripts/redact_free_text_*.R
+
+# Bertopic outputs
+scripts/bertopic_userResponse_1_top10.csv
+scripts/bertopic_userResponse_1_top10.csv
 
 # Figures not used in the paper (made by the private scripts 06b, 09 and 10)
 figures/supplement/fig-causal-forest.png

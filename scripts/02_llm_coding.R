@@ -8,9 +8,9 @@
 #   3. Nuance ("clear-claim" definition), rated for each AI turn
 #
 # Reads   data/clean_dfs.RData (df_both)
-# Writes  data/df_convosfin.xlsx                    theme and evidence count, one row per conversation
-#         data/df_strategy_coded_checkpoint.rds     strategies and quality, one row per AI turn
-#         data/df_nuance_clearclaim_checkpoint.rds  nuance, one row per AI turn
+# Writes  data/df_convosfin.xlsx                               theme and evidence count, one row per conversation
+#         data/llm_coding/df_strategy_coded_checkpoint.rds     strategies and quality, one row per AI turn
+#         data/llm_coding/df_nuance_clearclaim_checkpoint.rds  nuance, one row per AI turn
 #
 # The coded files are already in data/, so this script is only needed to re-code. It is resumable: conversations that
 # are already coded are skipped, so a rerun costs nothing when everything is done and an interrupted run continues
@@ -21,11 +21,11 @@
 # The same prompts can be run on any OpenAI-compatible server (vLLM, Ollama, llama.cpp) with environment variables:
 #   OPENAI_BASE_URL  endpoint, default https://api.openai.com/v1 (e.g. http://localhost:8000/v1 for vLLM)
 #   LLM_MODEL        model name sent to the server, default gpt-4o-2024-08-06
-#   LLM_TAG          output suffix, default "" (the GPT-4o files). A tag such as "local" writes data/*_local.* instead
+#   LLM_TAG          output suffix, default "" (the GPT-4o files). A tag such as "local" writes data/llm_coding/*_local.* instead
 #                    and leaves the GPT-4o files untouched; no API key is needed for a non-OpenAI endpoint
 #   LLM_WORKERS      parallel requests, default 6;  LLM_TIMEOUT  seconds per request, default 120
 #   LLM_CONSPIRACY   set to 1 to also re-classify each initial claim as election conspiracy or not
-#                    (data/conspiracy_filter_<tag>.rds; the sample filter, from data/threat_all_statement_nlp.xlsx)
+#                    (data/llm_coding/conspiracy_filter_<tag>.rds; the sample filter, from data/threat_all_statement_nlp.xlsx)
 #   LLM_PROMPTS      an R file that replaces the prompts with reworded ones (prompt-sensitivity check), e.g.
 #                    scripts/02_llm_coding_prompts_reworded.R
 #
@@ -48,13 +48,16 @@ if (file.exists(here::here(".env"))) readRenviron(here::here(".env"))
 
 MODEL      <- Sys.getenv("LLM_MODEL", "gpt-4o-2024-08-06")
 BASE_URL   <- sub("/$", "", Sys.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
-TAG        <- Sys.getenv("LLM_TAG", "")                       # "" = the GPT-4o outputs; otherwise written as data/<file>_<tag>.<ext>
+TAG        <- Sys.getenv("LLM_TAG", "")                       # "" = the GPT-4o outputs; otherwise written as data/llm_coding/<file>_<tag>.<ext>
 N_WORKERS  <- as.integer(Sys.getenv("LLM_WORKERS", "6"))      # parallel API calls
 TIMEOUT    <- as.numeric(Sys.getenv("LLM_TIMEOUT", "120"))
 BATCH_SIZE <- 25                                              # conversations per checkpoint
 USE_OPENAI <- grepl("api.openai.com", BASE_URL, fixed = TRUE)
 SUFFIX     <- if (nzchar(TAG)) paste0("_", TAG) else ""
-if (nzchar(TAG) && USE_OPENAI) message("LLM_TAG is set but the endpoint is OpenAI: outputs go to data/*", SUFFIX, ".*")
+if (nzchar(TAG) && USE_OPENAI) message("LLM_TAG is set but the endpoint is OpenAI: outputs go to data/llm_coding/*", SUFFIX, ".*")
+
+CODING     <- here::here("data", "llm_coding")                # turn-level codes and every re-coding
+dir.create(CODING, showWarnings = FALSE)
 
 load(here::here("data", "clean_dfs.RData"))   # df_both
 
@@ -284,7 +287,7 @@ code_turns <- function(row, prompt) {
 
 # Pass 1: claim theme and evidence count -> data/df_convosfin.xlsx --------------
 
-convosfin_path <- here::here("data", paste0("df_convosfin", SUFFIX, ".xlsx"))
+convosfin_path <- if (nzchar(TAG)) file.path(CODING, paste0("df_convosfin", SUFFIX, ".xlsx")) else here::here("data", "df_convosfin.xlsx")
 
 columns_out <- c(
   "ResponseId", "Study", "ConditionRaw", "ConditionChat", "messageType",
@@ -307,7 +310,7 @@ eligible <- df_both %>%
   select(any_of(columns_out))
 
 existing <- if (file.exists(convosfin_path)) read_excel(convosfin_path) else tibble(ResponseId = character())
-theme_checkpoint <- here::here("data", paste0("df_convos_checkpoint", SUFFIX, ".rds"))
+theme_checkpoint <- file.path(CODING, paste0("df_convos_checkpoint", SUFFIX, ".rds"))
 
 coded <- code_in_batches(filter(eligible, !ResponseId %in% existing$ResponseId), code_theme_evidence, theme_checkpoint)
 
@@ -336,8 +339,8 @@ convos <- df_both %>%
   summarise(ConvoText = paste0(if_else(who == "GPT", "Persuader", "Respondent"), ", Response ", round, ": ", text,
                                collapse = "\n\n"))
 
-invisible(code_in_batches(convos, \(row) code_turns(row, strategy_prompt), here::here("data", paste0("df_strategy_coded_checkpoint", SUFFIX, ".rds"))))
-invisible(code_in_batches(convos, \(row) code_turns(row, nuance_prompt),   here::here("data", paste0("df_nuance_clearclaim_checkpoint", SUFFIX, ".rds"))))
+invisible(code_in_batches(convos, \(row) code_turns(row, strategy_prompt), file.path(CODING, paste0("df_strategy_coded_checkpoint", SUFFIX, ".rds"))))
+invisible(code_in_batches(convos, \(row) code_turns(row, nuance_prompt),   file.path(CODING, paste0("df_nuance_clearclaim_checkpoint", SUFFIX, ".rds"))))
 
 
 # Optional pass: the sample filter (is the initial claim an election conspiracy?) -------------------------------
@@ -351,5 +354,5 @@ if (Sys.getenv("LLM_CONSPIRACY") == "1") {
     filter(!is.na(text), nzchar(trimws(text)))
   code_filter <- function(row) tibble(ResponseId = row$ResponseId,
                                       Conspiracy = tolower(substr(gsub("[^A-Za-z]", "", ask_gpt(conspiracy_prompt, row$text)), 1, 1)))
-  invisible(code_in_batches(stmts, code_filter, here::here("data", paste0("conspiracy_filter", SUFFIX, ".rds"))))
+  invisible(code_in_batches(stmts, code_filter, file.path(CODING, paste0("conspiracy_filter", SUFFIX, ".rds"))))
 }

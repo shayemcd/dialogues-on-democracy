@@ -27,13 +27,14 @@ you already have. On R 4.6 or later, groundhog refuses this date: set `use_groun
 `"raw"` (rebuilds `data/clean_dfs.RData` from the shareable raw data). `scripts/02d_bertopic.py` runs separately in Python 3.9+.
 
 **Re-coding with another model.** `02_llm_coding.R` also works with any OpenAI-compatible server (for example a local vLLM or Ollama endpoint).
-Set `OPENAI_BASE_URL`, `LLM_MODEL` and `LLM_TAG`; outputs are then written to `data/*_<tag>.*` and the GPT-4o files are not touched.
+Set `OPENAI_BASE_URL`, `LLM_MODEL` and `LLM_TAG`; outputs are then written to `data/llm_coding/*_<tag>.*` and the GPT-4o files are not touched.
 `LLM_PROMPTS=scripts/02_llm_coding_prompts_reworded.R` swaps in reworded prompts (the same items, scales and output format in other words)
-to test whether the codes depend on the wording. `02e_compare_local_coding.R` uses every re-coding in `data/` (or those listed in `LLM_TAG`,
-comma-separated). It reports how each coder uses the 0 to 10 scale on every item (`figures/fig-score-distributions.svg`), how reliable each code is across coders and
+to test whether the codes depend on the wording. `02e_compare_local_coding.R` uses every re-coding in `data/llm_coding/` (or those listed in `LLM_TAG`,
+comma-separated). It reports how each coder uses the 0 to 10 scale on every item (`figures/supplement/fig-score-distributions.svg`), how reliable each code is across coders and
 prompt wordings (Krippendorff's alpha), whether the main effects and strategy models change with each coder's codes
-(`figures/fig-strategy-quality-coders.svg`), and each model's agreement with GPT-4o (precision,
+(`figures/supplement/fig-strategy-quality-coders.svg`), and each model's agreement with GPT-4o (precision,
 recall, F1, alpha, MAE), with the exact model versions, settings and prompts. Agreement between models is reliability, not accuracy.
+Qwen2.5-7B, much smaller than the others, is left out of the headline reliability, the figures and the all-coder average (decided after seeing its results); its codes and comparisons are still reported.
 It writes `results/local_vs_gpt_coding.csv`; `rmarkdown::render("scripts/02e_compare_local_coding.R")` gives the same as a report
 (`scripts/02e_compare_local_coding.html`).
 

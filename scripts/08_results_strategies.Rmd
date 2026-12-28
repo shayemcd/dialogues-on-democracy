@@ -75,10 +75,10 @@ item_labels <- tibble(construct = items,
 ```{r coded turns}
 # nuance uses the corrected clear-claim measure (a defensible claim plus acknowledged qualifications; hedging alone does not count)
 
-nuance_clearclaim <- readRDS(here::here("data", "df_nuance_clearclaim_checkpoint.rds")) %>%
+nuance_clearclaim <- readRDS(here::here("data", "llm_coding", "df_nuance_clearclaim_checkpoint.rds")) %>%
   transmute(ResponseId, Round = as.numeric(round), Nuance_ClearClaim = as.numeric(Nuance))
 
-df_strategy_long <- readRDS(here::here("data", "df_strategy_coded_checkpoint.rds")) %>%
+df_strategy_long <- readRDS(here::here("data", "llm_coding", "df_strategy_coded_checkpoint.rds")) %>%
   filter(!(parse_error %in% TRUE)) %>%              # parse_error is FALSE or NA (never TRUE) in the checkpoint
   rename(Round = round) %>%
   mutate(across(all_of(items), as.numeric), Round = as.numeric(Round)) %>%
@@ -90,7 +90,7 @@ df_strategy_long <- readRDS(here::here("data", "df_strategy_coded_checkpoint.rds
          Relational_r = rowMeans(across(all_of(clusters$Relational)), na.rm = TRUE),
          Narrative_r  = rowMeans(across(all_of(clusters$Narrative)),  na.rm = TRUE))
 
-save(df_strategy_long, file = here::here("data", "df_strategy_coded.RData"))
+save(df_strategy_long, file = here::here("data", "llm_coding", "df_strategy_coded.RData"))
 
 # one row per participant: mean of each construct over the conversation (evidence count is also summed)
 dat <- df_strategy_long %>%
@@ -192,7 +192,7 @@ fig_strategies <- net %>%
   theme(legend.position = "top")
 fig_strategies
 
-ggsave("figures/fig-strategy-quality-significant.png", fig_strategies, width = 8, height = 5, dpi = 600, create.dir = TRUE)
+ggsave("figures/supplement/fig-strategy-quality-significant.png", fig_strategies, width = 8, height = 5, dpi = 600, create.dir = TRUE)
 ```
 
 # Argument quality, tone and condition
