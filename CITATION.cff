@@ -15,6 +15,9 @@ authors:
     given-names: "David G."
     orcid: "https://orcid.org/0000-0001-8975-2783"
 year: 2026
+version: "v1"
+date-released: "2026-12-28"
+doi: "10.5281/zenodo.25724510"
 url: "https://github.com/shayemcd/dialogues-on-democracy"
 repository-code: "https://github.com/shayemcd/dialogues-on-democracy"
 preferred-citation:

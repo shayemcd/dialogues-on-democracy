@@ -4,6 +4,7 @@ Code, de-identified data and survey instruments for the paper.
 
 - **Authors:** Shaye-Ann M. Hopkins, Thomas H. Costello, Gordon Pennycook, David G. Rand
 - **Preprint:** Hopkins, S., Costello, T., Pennycook, G., & Rand, D. (2026). Research Square. https://doi.org/10.21203/rs.3.rs-8663921/v1
+- **Data and code:** Hopkins, S.-A. M., Costello, T. H., Pennycook, G., & Rand, D. G. (2026). Dialogues on Democracy: Belief-Tailored AI Conversations Reduce Inaccurate Election Denial Beliefs (Version v1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25724510
 - **Preregistrations:** [Study 1](https://osf.io/rq3fm/overview), [Study 2](https://osf.io/pgdzw/overview)
 - **Conversation explorer:** [Shiny app](https://shaye-hopkins.shinyapps.io/ai-election-convos/)
 - **License:** code MIT; data, surveys, documentation and figures CC BY 4.0 (see [LICENSE](LICENSE)).
