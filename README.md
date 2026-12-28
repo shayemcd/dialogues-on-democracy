@@ -38,8 +38,6 @@ Qwen2.5-7B, much smaller than the others, is left out of the headline reliabilit
 It writes `results/local_vs_gpt_coding.csv`; `rmarkdown::render("scripts/02e_compare_local_coding.R")` gives the same as a report
 (`scripts/02e_compare_local_coding.html`).
 
-**Independent check.** `Rscript scripts/replication_independent.R` Claude-generated script that rebuilds the samples and the main results from `data/raw/original_dfs_shareable.RData` with base R and dplyr only (written from the documented exclusion rules) and compares them with the saved results in`results/` (`results/replication_comparison.csv`).
-
 ## What is here
 
 ```
@@ -51,19 +49,18 @@ figures/    figures named by their Quarto label
 surveys/    Qualtrics .qsf files and printed copies of both surveys
 ```
 
-| Script                                                   | What it does                                                                                                        |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `01_cleaning.Rmd`                                      | Cleans the raw data, applies exclusions, builds analysis variables, removes identifiers                             |
-| `02_llm_coding.R`, `02d_bertopic.py`                 | GPT coding of themes, strategies and nuance; BERTopic model                                                         |
+| Script                                                               | What it does                                                                                                                      |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `01_cleaning.Rmd`                                                  | Cleans the raw data, applies exclusions, builds analysis variables, removes identifiers                                           |
+| `02_llm_coding.R`, `02d_bertopic.py`                             | GPT coding of themes, strategies and nuance; BERTopic model                                                                       |
 | `02e_compare_local_coding.R`, `02_llm_coding_prompts_reworded.R` | Re-coding with other models and reworded prompts: reliability of the codes, whether the conclusions change, agreement with GPT-4o |
-| `03a_method_descriptives.R`, `03b_method_checks.Rmd` | Sample descriptives, attrition, speeders, evidence counts, power                                                    |
-| `04_measures.Rmd`                                      | Factor analysis, correlations and reliability of the denialism measures                                             |
-| `05_main_results.Rmd`                                  | Effects by condition (HC1 robust SEs), sensitivity models, voting, Lee bounds                                       |
-| `05b_effects_bayesian.R`                               | Bayesian censored (Tobit) regressions                                                                               |
-| `06_results_belief_level.Rmd`                          | Effects by baseline conviction: interactions, GAMs, quantile regression, die-hards, leaving the ceiling; builds Figure 2 |
-| `07_results_themes.Rmd`                                | Claim themes and effects by theme; sentiment across conversation rounds                                             |
-| `08_results_strategies.Rmd`                            | Persuasion strategies and argument quality, net of one another                                                      |
-| `replication_independent.R`                            | Independent re-implementation (base R + dplyr) of the samples and main results; compares with `results/`          |
+| `03a_method_descriptives.R`, `03b_method_checks.Rmd`             | Sample descriptives, attrition, speeders, evidence counts, power                                                                  |
+| `04_measures.Rmd`                                                  | Factor analysis, correlations and reliability of the denialism measures                                                           |
+| `05_main_results.Rmd`                                              | Effects by condition (HC1 robust SEs), sensitivity models, voting, Lee bounds                                                     |
+| `05b_effects_bayesian.R`                                           | Bayesian censored (Tobit) regressions                                                                                             |
+| `06_results_belief_level.Rmd`                                      | Effects by baseline conviction: interactions, GAMs, quantile regression, die-hards, leaving the ceiling; builds Figure 2          |
+| `07_results_themes.Rmd`                                            | Claim themes and effects by theme; sentiment across conversation rounds                                                           |
+| `08_results_strategies.Rmd`                                        | Persuasion strategies and argument quality, net of one another                                                                    |
 
 Run `05` before `06`: Figure 2 panel a is built in `05` and saved to `results/fig_effects.rds`.
 Seeds are set where results are stochastic (`set.seed(42)` in `04` and `06`; fixed seeds in `05` and `05b`).
